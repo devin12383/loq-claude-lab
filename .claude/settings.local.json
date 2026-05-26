@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(C:\\\\dev\\\\legend-open-quest\\\\reference\\\\**)",
+      "Edit(C:\\\\dev-local\\\\legend-open-quest\\\\**)",
+      "Write(C:\\\\dev-local\\\\legend-open-quest\\\\**)",
+      "Bash"
+    ]
+  }
+}

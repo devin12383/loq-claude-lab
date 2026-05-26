@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Sprint 22.5 Item 1: defeat HTTP disk cache. The desktop launcher
+         rebuilds dist/ on every run; if Chrome serves a stale index.html
+         from cache, it points at hashed bundle filenames that no longer
+         exist and the kid sees a pre-Sprint-22 build until they hard-refresh. -->
+    <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate, max-age=0" />
+    <meta http-equiv="Pragma" content="no-cache" />
+    <meta http-equiv="Expires" content="0" />
+    <title>Legend Open Quest</title>
+    <meta name="description" content="A Legend of Zelda NES-inspired browser game">
+    <meta name="author" content="Legend Open Quest" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Legend Open Quest">
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Legend Open Quest">
+    <meta property="og:description" content="A Legend of Zelda NES-inspired browser game">
+    <meta name="twitter:description" content="A Legend of Zelda NES-inspired browser game">
+
+    <!-- NES pixel font -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+    <!-- Sprint 8: Tri Bond Quest Elegant — used for the number bond UI overlay -->
+    <link rel="stylesheet" href="/fonts/tri-bond-quest-elegant.css">
+  </head>
+
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

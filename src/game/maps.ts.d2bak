@@ -1,0 +1,1649 @@
+import { Room, Enemy, Item, NPC, Boss, TileType, Warp, SCREEN_COLS, SCREEN_ROWS } from './types';
+
+function createEnemy(type: Enemy['type'], x: number, y: number): Enemy {
+  const hpMap: Record<Enemy['type'], number> = {
+    octorok: 1, keese: 1, stalfos: 2, moblin: 3, darknut: 4, wizzrobe: 3,
+    lynel: 6, leever: 2, blade_trap: 99, wallmaster: 3,
+  };
+  const e: Enemy = {
+    type, pos: { x: x * 16, y: y * 16 }, width: 16, height: 16,
+    direction: 'down', health: hpMap[type],
+    moveTimer: 0, shootTimer: 0, stunTimer: 0, dead: false,
+  };
+  if (type === 'blade_trap') {
+    e.originX = x * 16;
+    e.originY = y * 16;
+    e.bladeTrapState = 'idle';
+  }
+  return e;
+}
+
+function createItem(type: Item['type'], x: number, y: number): Item {
+  return { type, pos: { x: x * 16, y: y * 16 }, width: 16, height: 16, collected: false };
+}
+
+function createNPC(type: NPC['type'], x: number, y: number, message: string, givesItem?: Item['type']): NPC {
+  return { type, pos: { x: x * 16, y: y * 16 }, width: 16, height: 16, message, givesItem, given: false };
+}
+
+function createMerchant(x: number, y: number, message: string, shopItems: { type: Item['type']; cost: number; sold: boolean }[]): NPC {
+  return { type: 'merchant', pos: { x: x * 16, y: y * 16 }, width: 16, height: 16, message, given: false, shopItems };
+}
+
+function makeRoom(
+  template: number[][],
+  enemies: Enemy[] = [],
+  items: Item[] = [],
+  exits: Room['exits'] = {},
+  npcs: NPC[] = [],
+  warps: Warp[] = [],
+  roomType: Room['roomType'] = 'overworld'
+): Room {
+  const tiles: TileType[][] = [];
+  for (let r = 0; r < SCREEN_ROWS; r++) {
+    tiles[r] = [];
+    for (let c = 0; c < SCREEN_COLS; c++) {
+      tiles[r][c] = (template[r]?.[c] ?? 0) as TileType;
+    }
+  }
+  return { tiles, enemies: [...enemies], items: [...items], exits, npcs: [...npcs], warps, roomType };
+}
+
+const O = 0; // grass
+const R = 1; // rock
+const W = 2; // water
+const S = 3; // sand
+const T = 4; // tree
+const C = 5; // cave
+const F = 6; // dungeon floor
+const X = 7; // dungeon wall
+const ST = 8; // stairs
+const L = 9; // locked door
+const B = 10; // bombable wall
+const G = 11; // gravestone
+const FE = 12; // fence
+const P = 13; // path
+
+// ===========================================================================================
+// OVERWORLD SCREEN TEMPLATES — faithful to NES Zelda Quest 1 biome layout
+// ===========================================================================================
+
+// Starting screen (0,0) — open area with paths, bombable rock wall south-east
+const screen_0_0: number[][] = [
+  [T,T,T,T,T,T,T,P,P,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,P,P,P,P,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,O,R,R,O,O,P,P,O,O,R,C,O,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [P,P,P,P,P,P,P,P,P,P,P,P,P,P,P,P],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,O,R,O,O,O,P,P,O,O,O,R,O,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,B,B,T],
+  [T,O,O,O,O,O,P,P,P,P,O,O,O,B,B,T],
+  [T,T,T,T,T,T,T,P,P,T,T,T,T,T,T,T],
+];
+
+// Old man cave (0,1) — compact NES-style sword cave
+// NES layout: solid top wall, open interior, exit gap at bottom center (cols 7-8)
+const screen_oldman: number[][] = [
+  [X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X],  // FIX 1: solid top wall
+  [X,X,X,X,F,F,F,F,F,F,F,F,X,X,X,X],  // Interior row 1 of 5
+  [X,X,X,X,F,F,F,F,F,F,F,F,X,X,X,X],  // Interior row 2 of 5
+  [X,X,X,X,F,F,F,F,F,F,F,F,X,X,X,X],  // Interior row 3 of 5
+  [X,X,X,X,F,F,F,F,F,F,F,F,X,X,X,X],  // Interior row 4 of 5
+  [X,X,X,X,F,F,F,F,F,F,F,F,X,X,X,X],  // Interior row 5 of 5
+  [X,X,X,X,X,X,X,F,F,X,X,X,X,X,X,X],  // exit gap at bottom center cols 7-8
+];
+
+// North of start (0,-1) — cave entrance to dungeon 1, exits left and right
+const screen_0_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,C,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// East screen (1,0) — water and sand
+const screen_1_0: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,B,B,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,B,B,O,W,W,O,O,O,O,W,W,O,O,O,T],
+  [T,O,O,W,W,W,W,O,O,W,W,W,W,O,O,T],
+  [T,O,O,O,W,W,O,O,O,O,W,W,O,O,O,T],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,S,S,S,O,O,O,O,S,S,S,O,O,T],
+  [T,O,O,S,S,S,O,O,O,O,S,S,S,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// Far east (2,0)
+const screen_2_0: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,R,R,R,O,O,O,O,R,R,R,O,O,T],
+  [O,O,O,R,O,O,O,O,O,O,O,O,R,O,O,O],
+  [T,O,O,R,O,O,O,O,O,O,O,O,R,O,O,T],
+  [T,O,O,R,R,R,O,O,O,O,R,R,R,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// West screen (-1,0) — exits right to start, left to shop
+const screen_n1_0: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,T,T,O,O,O,C,O,O,O,O,T,T,O,T],
+  [T,O,T,O,O,O,O,O,O,O,O,O,O,T,O,T],
+  [T,O,O,O,O,O,O,FE,FE,O,O,O,O,O,O,T],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,O,O,O,O,O,FE,FE,O,O,O,O,O,O,T],
+  [T,O,T,O,O,O,O,O,O,O,O,O,O,T,O,T],
+  [T,O,T,T,O,O,O,O,O,O,O,O,T,T,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,T,T,T,T,B,B,T,T,B,B,T,T,T,T,T],
+];
+
+// South lakeside (0,2) — water area with fairy fountain cave
+const screen_0_2: number[][] = [
+  [T,T,T,T,T,T,T,P,P,T,T,T,T,T,T,T],
+  [T,O,O,O,O,S,S,S,S,S,S,O,O,O,O,T],
+  [T,O,O,S,S,S,W,W,W,W,S,S,O,O,O,T],
+  [T,O,S,S,W,W,W,W,W,W,W,W,S,S,O,T],
+  [T,O,S,W,W,W,W,W,W,W,W,W,W,S,O,T],
+  [T,O,S,W,W,W,W,W,W,W,W,W,W,S,O,T],
+  [T,O,S,S,W,W,W,W,W,W,W,W,S,S,O,T],
+  [T,O,O,S,S,S,W,W,W,W,S,S,O,O,O,T],
+  [T,O,O,O,O,S,S,S,S,S,S,O,O,R,C,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,R,R,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// Fairy fountain cave interior
+const screen_fairy_cave: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,W,W,W,W,W,W,F,F,F,F,R],
+  [R,F,F,F,W,W,W,W,W,W,W,W,F,F,F,R],
+  [R,F,F,W,W,W,W,W,W,W,W,W,W,F,F,R],
+  [R,F,F,W,W,W,W,W,W,W,W,W,W,F,F,R],
+  [R,F,F,F,W,W,W,W,W,W,W,W,F,F,F,R],
+  [R,F,F,F,F,W,W,W,W,W,W,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// Northwest forest maze (-1,-1)
+const screen_n1_n1: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,T,O,T,T,O,T,O,O,T,O,T,T,O,T,T],
+  [T,O,O,O,T,O,O,O,O,O,O,T,O,O,O,T],
+  [T,T,O,O,O,O,T,T,T,O,O,O,O,O,T,T],
+  [T,O,O,T,O,O,O,O,O,O,O,T,O,O,O,O],
+  [T,O,O,O,O,T,O,O,O,T,O,O,O,G,O,O],
+  [T,T,O,O,O,O,O,T,O,O,O,O,T,O,T,T],
+  [T,O,O,T,O,O,O,O,O,O,T,O,O,B,B,T],
+  [T,O,O,O,O,T,T,O,O,T,T,O,O,B,B,T],
+  [T,T,O,O,O,O,O,O,O,O,O,O,O,T,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// Shop cave (-2,0) — merchant interior
+const screen_shop: number[][] = [
+  [X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,X,X,X,X,X,X,ST,ST,X,X,X,X,X,X,X],
+];
+
+// Northeast canyon (1,-1)
+const screen_1_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,R,O,O,R,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,R,O,O,O,O,G,O,O,G,O,O,O,O,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,B,B,O,O,O,R,O,O,R,O,O,O,O,O,R],
+  [R,B,B,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// River crossing screen (-1,1)
+const screen_n1_1: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,W,W,W,W,W,W,W,W,O,O,O,T],
+  [T,O,O,W,W,W,W,W,W,W,W,W,W,O,O,T],
+  [T,O,W,W,W,W,W,W,W,W,W,W,W,W,O,T],
+  [T,O,W,W,W,W,P,P,P,P,W,W,W,W,O,T],
+  [O,O,S,W,W,W,P,P,P,P,W,W,W,S,O,O],
+  [T,O,W,W,W,W,P,P,P,P,W,W,W,W,O,T],
+  [T,O,W,W,W,W,W,W,W,W,W,W,W,W,O,T],
+  [T,O,O,W,W,W,W,W,W,W,W,W,W,O,O,T],
+  [T,O,O,O,W,W,W,W,W,W,W,W,O,O,O,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// Desert screen (2,-1)
+const screen_2_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,S,S,S,S,S,S,S,S,S,S,S,S,S,S,R],
+  [R,S,S,R,S,S,S,S,S,S,S,S,R,S,S,R],
+  [R,S,S,S,S,S,S,S,S,S,S,S,S,S,S,R],
+  [R,S,S,S,S,R,S,S,S,S,R,S,S,S,S,R],
+  [O,S,S,S,S,S,S,S,S,S,S,S,S,S,S,O],
+  [R,S,S,S,S,S,S,S,S,S,S,S,S,S,S,R],
+  [R,S,S,R,R,S,S,C,S,S,S,R,R,S,S,R],
+  [R,S,S,R,S,S,S,S,S,S,S,S,R,S,S,R],
+  [R,S,S,S,S,S,S,S,S,S,S,S,S,S,S,R],
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+];
+
+// Graveyard screen (1,1)
+const screen_1_1: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,G,O,O,G,O,O,G,O,O,G,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,G,O,O,G,O,O,O,O,G,O,O,G,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [O,O,G,O,G,O,O,O,O,O,O,G,O,G,O,O],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,G,O,O,G,O,O,O,O,G,O,O,G,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,G,O,O,G,O,O,G,O,O,G,O,O,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// Mountain pass (1,2) — rocky path
+const screen_1_2: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,R,R,O,O,O,O,O,O,R,R,O,O,T],
+  [T,O,R,R,O,O,O,O,O,O,O,O,R,R,O,T],
+  [T,O,O,O,O,R,O,O,O,O,R,O,O,O,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,O,R,O,O,P,P,P,P,O,O,R,O,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,R,O,O,O,O,O,O,O,O,O,O,R,O,T],
+  [T,O,R,R,O,O,O,C,O,O,O,O,R,R,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// Hidden cave interior (generic for treasure caves)
+const screen_hidden_cave: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,F,F,F,F,F,F,F,F,F,F,F,F,F,F,R],
+  [R,R,R,R,R,R,R,ST,ST,R,R,R,R,R,R,R],
+];
+
+// East wasteland (2,1) — tough enemies
+const screen_2_1: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,S,S,S,O,O,O,O,O,O,O,O,S,S,S,T],
+  [T,S,O,O,O,R,O,O,O,O,R,O,O,O,S,T],
+  [T,O,O,R,O,O,O,O,O,O,O,O,R,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [O,O,O,O,O,O,O,G,G,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,R,O,O,O,O,O,O,O,O,R,O,O,T],
+  [T,S,O,O,O,R,O,O,O,O,R,O,O,O,S,T],
+  [T,S,S,S,O,O,O,O,O,O,O,O,S,S,S,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// ===========================================================================================
+// NEW OVERWORLD SCREENS — expanding the world faithfully
+// ===========================================================================================
+
+// (-2,1) Deep Western Forest — dense trees, hidden paths
+const screen_n2_1: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,T,O,O,T,T,O,O,O,O,T,T,O,O,T,T],
+  [T,O,O,O,O,T,O,O,O,O,T,O,O,O,O,T],
+  [T,O,O,T,O,O,O,O,O,O,O,O,T,O,O,T],
+  [T,O,T,T,O,O,O,O,O,O,O,O,T,T,O,T],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,T,T,O,O,O,O,O,O,O,O,T,T,O,T],
+  [T,O,O,T,O,O,O,C,O,O,O,O,T,O,O,T],
+  [T,O,O,O,O,T,O,O,O,O,T,O,O,O,O,T],
+  [T,T,O,O,T,T,O,O,O,O,T,T,O,O,T,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// (-3,0) Far West Forest Edge — trees thinning to rocks
+const screen_n3_0: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,T,O,O,O,T],
+  [T,O,R,R,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,R,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,T,O,O,O,O,T,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,O,O,O,T,O,O,O,O,T,O,O,O,O,T],
+  [T,O,R,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,R,R,O,O,O,O,O,O,O,O,O,C,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,T,O,O,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// (-3,1) Western River Valley — river flowing north-south
+const screen_n3_1: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,O,W,W,W,W,W,W,W,O,O,O,O,T],
+  [T,O,O,W,W,W,W,W,W,W,W,W,O,O,O,T],
+  [T,O,O,W,W,O,O,O,O,O,W,W,O,O,O,T],
+  [T,O,O,W,O,O,O,O,O,O,O,W,O,O,O,T],
+  [O,O,O,W,O,O,O,O,O,O,O,W,O,O,O,T],
+  [T,O,O,W,O,O,O,O,O,O,O,W,O,O,O,T],
+  [T,O,O,W,W,O,O,O,O,O,W,W,O,O,O,T],
+  [T,O,O,O,W,W,W,W,W,W,W,O,O,O,O,T],
+  [T,O,O,O,O,W,W,W,W,W,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// (-2,2) Southwest Meadow — gentle open field with scattered trees
+const screen_n2_2: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,T,O,O,O,O,T,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,T,O,O,O,O,O,O,O,O,T,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// (-1,2) Southern Forest Path — path leads south toward coast
+const screen_n1_2: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,T,O,O,O,O,P,P,O,O,O,O,T,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,P,P,P,P,O,O,O,O,O,T],
+  [O,O,O,O,O,P,P,P,P,P,P,O,O,O,O,O],
+  [T,O,O,O,O,O,P,P,P,P,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,T,O,O,O,O,P,P,O,O,O,O,T,O,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,P,P,T,T,T,T,T,T,T],
+];
+
+// (0,4) South Beach / Coast — sandy coast with water
+const screen_0_4: number[][] = [
+  [T,T,T,T,T,T,T,P,P,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,P,P,O,O,O,O,O,O,T],
+  [T,O,O,S,S,O,O,P,P,O,O,S,S,O,O,T],
+  [T,O,S,S,S,S,O,O,O,O,S,S,S,S,O,T],
+  [T,S,S,S,S,S,S,S,S,S,S,S,S,S,S,T],
+  [S,S,S,W,W,S,S,S,S,S,S,W,W,S,S,S],
+  [S,W,W,W,W,W,S,S,S,S,W,W,W,W,W,S],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+];
+
+// (-1,3) Southwest Lake — large lake area with island
+const screen_n1_3: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,W,W,W,W,W,W,W,W,O,O,O,T],
+  [T,O,O,W,W,W,W,W,W,W,W,W,W,O,O,T],
+  [T,O,W,W,W,W,O,O,O,O,W,W,W,W,O,T],
+  [T,O,W,W,W,O,O,O,O,O,O,W,W,W,O,T],
+  [O,O,W,W,W,O,O,C,O,O,O,W,W,W,O,T],
+  [T,O,W,W,W,O,O,O,O,O,O,W,W,W,O,T],
+  [T,O,W,W,W,W,O,O,O,O,W,W,W,W,O,T],
+  [T,O,O,W,W,W,W,W,W,W,W,W,W,O,O,T],
+  [T,O,O,O,W,W,W,W,W,W,W,W,O,O,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// (-1,4) Southern Ruins — abandoned structures near coast  
+const screen_n1_4: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,R,R,O,O,O,O,O,O,R,R,O,O,T],
+  [T,O,R,R,R,R,O,O,O,O,R,R,R,R,O,T],
+  [T,O,R,F,F,R,O,O,O,O,R,F,F,R,O,T],
+  [T,O,R,F,F,R,O,O,O,O,R,F,F,R,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,S,S,S,O,O,O,O,O,O,S,S,S,O,T],
+  [T,S,S,S,S,S,S,S,S,S,S,S,S,S,S,T],
+  [S,S,S,S,S,S,S,S,S,S,S,S,S,S,S,S],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+];
+
+// (2,2) Eastern Cliffs — rocky cliffs with cave entrance (future Dungeon 2 area)
+const screen_2_2: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [O,O,O,O,O,O,O,C,O,O,O,O,O,O,O,O],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (3,0) Mountain Base East — foothills leading east
+const screen_3_0: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,S,S,O,O,O,O,O,O,O,O,O,O,S,S,R],
+  [R,S,O,O,O,O,R,O,O,R,O,O,O,O,S,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,S,O,O,O,O,R,O,O,R,O,O,O,O,S,R],
+  [R,S,S,O,O,O,O,O,O,O,O,O,O,S,S,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (3,1) Eastern Shore — beach meets rocks
+const screen_3_1: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,S,S,S,R],
+  [R,O,O,O,O,R,O,O,O,O,O,S,S,W,W,R],
+  [R,O,O,O,O,O,O,O,O,O,S,S,W,W,W,R],
+  [O,O,O,O,O,O,O,O,O,S,S,W,W,W,W,R],
+  [R,O,O,O,O,O,O,O,O,O,S,S,W,W,W,R],
+  [R,O,O,O,O,R,O,O,O,O,O,S,S,W,W,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,S,S,S,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (4,0) Far East Peninsula — "EASTMOST PENNINSULA IS THE SECRET"
+const screen_4_0: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [O,O,O,O,O,O,O,C,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+];
+
+// (-2,-1) Northwest Mountain Approach — rocky terrain
+const screen_n2_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,R,R,O,O,O,O,O,O,O,O,R,R,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [O,O,O,O,O,R,O,O,O,O,R,O,O,O,O,O],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,R,R,O,O,O,O,O,O,O,O,R,R,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (-3,-1) Mountain Pass West — narrow rocky pass
+const screen_n3_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,R,O,O,O,R,R,O,O,R,R,O,O,O,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,O,O,O,O,R,R,O,O,R,R,O,O,O,O,O],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,C,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,O,O,O,R,R,O,O,R,R,O,O,O,R,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (3,-1) Northeast Mountains — rocky highlands
+const screen_3_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,S,S,O,O,R,O,O,O,O,R,O,O,S,S,R],
+  [R,S,O,O,O,O,O,O,O,O,O,O,O,O,S,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [O,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,S,O,O,O,O,O,O,O,O,O,O,O,O,S,R],
+  [R,S,S,O,O,R,O,O,O,O,R,O,O,S,S,R],
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+];
+
+// (4,-1) Far Northeast — Dungeon 3 entrance area (Manji)
+const screen_4_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,R,O,O,O,C,O,O,O,O,R,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+];
+
+// (-4,0) Far West Dead End — Secret Potion Shop area
+const screen_n4_0: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,R,R,R,O,O,R,R,R,O,O,O,T],
+  [T,O,O,R,R,F,R,O,O,R,F,R,R,O,O,T],
+  [T,O,O,R,F,F,R,O,O,R,F,F,R,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,O,R,F,F,R,O,O,R,F,F,R,O,O,T],
+  [T,O,O,R,R,F,R,O,O,R,F,R,R,O,O,T],
+  [T,O,O,O,R,R,R,C,O,R,R,R,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+];
+
+// (0,5) Southern Peninsula — Dungeon 4 entrance (Snake)
+const screen_0_5: number[][] = [
+  [S,S,S,S,S,S,S,P,P,S,S,S,S,S,S,S],
+  [S,O,O,O,O,S,S,P,P,S,S,O,O,O,O,S],
+  [S,O,O,O,S,S,W,W,W,W,S,S,O,O,O,S],
+  [S,O,O,S,W,W,W,W,W,W,W,W,S,O,O,S],
+  [S,O,O,O,O,O,O,O,O,O,O,O,O,O,O,S],
+  [S,O,O,O,O,O,O,C,O,O,O,O,O,O,O,S],
+  [S,O,O,O,O,O,O,O,O,O,O,O,O,O,O,S],
+  [S,S,S,W,W,W,W,W,W,W,W,W,W,S,S,S],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+];
+
+// (-3,-2) Death Mountain Foothills — rocky climb up
+const screen_n3_n2: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,R,O,O,O,R,O,O,O,O,R,O,O,O,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,O,O,O,R,O,O,O,O,R,O,O,O,R,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (-4,-1) Death Mountain Approach — Dungeon 5 entrance (Lizard) area
+const screen_n4_n1: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,R,O,O,O,R,R,O,O,R,R,O,O,O,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,C,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,O],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,O,O,O,R,R,O,O,R,R,O,O,O,R,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (-4,-2) Death Mountain Summit — Dungeon 6 entrance (Dragon) area  
+const screen_n4_n2: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,R,R,O,O,R,R,O,O,R,R,O,O,R,R,R],
+  [R,R,O,O,O,O,O,O,O,O,O,O,O,O,R,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,C,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,R,O,O,O,O,O,O,O,O,O,O,O,O,R,R],
+  [R,R,R,O,O,R,R,O,O,R,R,O,O,R,R,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (-2,-2) Northern Highlands — rocky highlands with dungeon 7 entrance (Demon)
+const screen_n2_n2: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,R,O,O,O,C,O,O,O,O,R,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,R,R,O,O,O,O,O,O,R,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (-1,-2) Northern Canyon — rocky, connects highlands
+const screen_n1_n2: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [O,O,O,O,O,R,O,O,O,O,R,O,O,O,O,O],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (2,-2) Northeast Highlands — rocky terrain Dungeon 8 entrance (Lion)
+const screen_2_n2: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,C,O,O,R,O,O,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (3,-2) Far North Mountains — Dungeon 9 entrance (Death Mountain)
+const screen_3_n2: number[][] = [
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+  [R,R,R,O,O,O,R,O,O,R,O,O,O,R,R,R],
+  [R,R,O,O,O,O,O,O,O,O,O,O,O,O,R,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,O,O,O,O,R,O,C,O,O,R,O,O,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,R,O,O,O,O,O,O,O,O,R,O,O,R],
+  [R,R,O,O,O,O,O,O,O,O,O,O,O,O,R,R],
+  [R,R,R,O,O,O,R,O,O,R,O,O,O,R,R,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (1,-3) was dungeon room. Need to be careful not to conflict with dungeon coordinates.
+// Our dungeon rooms use y <= -2 with positive x coords. Let me verify:
+// Dungeon rooms: (0,-2), (-1,-2), (1,-2) — BUT (-1,-2) and (1,-2) are dungeon rooms!
+// So overworld screen_n1_n2 and screen_2_n2 must NOT use those coords.
+// Let me rename them. The dungeon entrance is at (0,-2) going down to dungeon.
+// Dungeon rooms at: 0,-2 | -1,-2 | 1,-2 | 0,-3 | 0,-4 | 1,-4 | -1,-4 | -1,-5 | -2,-5 | 0,-6 | 0,-7 | 0,-8 | -1,-8 | 1,-6 | 2,-6 | 2,-7 | 3,-7
+// So y=-2 rooms x=-1,0,1 are taken. y=-3 x=0 taken. y=-4 x=-1,0,1 taken. etc.
+// For overworld highlands I need different coordinates. Let me use higher y values to avoid conflict.
+// Actually our overworld goes NORTH (negative y), dungeon also goes north (more negative).
+// The problem: dungeon rooms at (-1,-2), (0,-2), (1,-2) etc conflict with overworld.
+// Currently the overworld reaches y=-1 (screen 0,-1 has cave to dungeon at 0,-2).
+// So the dungeon occupies y=-2 to y=-8.
+// For highlands/mountains, I need to go AROUND the dungeon or use x coordinates outside dungeon range.
+// Dungeon x range: -2 to 3. So x=-3,-4,4,5 are safe at any y. Or use y >= -1 for overworld.
+// 
+// Solution: Route the overworld highlands WEST and EAST of the dungeon:
+// Use x <= -3 or x >= 3 at y = -1, -2.
+
+// Let me use y=100+ range for "dungeon entrance interiors" to avoid conflicts with dungeon 1 rooms
+// For now, the caves on the overworld just show "DUNGEON X AHEAD" messages
+
+// (-3,2) Western Swamp — marshy area
+const screen_n3_2: number[][] = [
+  [T,T,T,T,T,T,T,T,T,T,T,T,T,T,T,T],
+  [T,O,O,O,O,W,W,O,O,W,W,O,O,O,O,T],
+  [T,O,O,S,W,W,O,O,O,O,W,W,S,O,O,T],
+  [T,O,S,W,W,O,O,O,O,O,O,W,W,S,O,T],
+  [T,O,O,W,O,O,O,O,O,O,O,O,W,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,O],
+  [T,O,O,W,O,O,O,O,O,O,O,O,W,O,O,T],
+  [T,O,S,W,W,O,O,O,O,O,O,W,W,S,O,T],
+  [T,O,O,S,W,W,O,O,O,O,W,W,S,O,O,T],
+  [T,O,O,O,O,W,W,O,O,W,W,O,O,O,O,T],
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+];
+
+// (2,3) Southeastern Ruins
+const screen_2_3: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,G,O,O,G,O,O,G,O,O,G,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,G,O,O,O,O,O,O,O,O,O,O,G,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,G,O,O,O,O,O,O,O,O,O,O,G,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,G,O,O,G,O,O,G,O,O,G,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,R,R,R,R,R,R,R,R,R],
+];
+
+// (1,3) Hidden treasure cave
+// Already exists, keep as is.
+
+// (0,3) Fairy cave interior  
+// Already exists, keep as is.
+
+// (-2,3) Western Coast — beach area
+const screen_n2_3: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [S,S,S,O,O,O,O,O,O,O,O,O,O,S,S,S],
+  [W,W,S,S,O,O,O,O,O,O,O,O,S,S,W,W],
+  [W,W,W,S,S,O,O,O,O,O,O,S,S,W,W,W],
+  [W,W,W,W,S,S,S,S,S,S,S,S,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+];
+
+// (1,4) Southeast Coast
+const screen_1_4: number[][] = [
+  [T,T,T,T,T,T,T,O,O,T,T,T,T,T,T,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,O,O,O,O,O,O,O,O,O,O,O,O,T],
+  [T,O,O,R,O,O,O,O,O,O,O,O,R,O,O,T],
+  [S,S,O,O,O,O,O,O,O,O,O,O,O,O,S,S],
+  [W,S,S,O,O,O,O,O,O,O,O,O,O,S,S,W],
+  [W,W,S,S,O,O,O,O,O,O,O,O,S,S,W,W],
+  [W,W,W,S,S,S,S,S,S,S,S,S,S,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+];
+
+// (-1,5) Far South — Potion shop hidden here
+const screen_n1_5: number[][] = [
+  [S,S,S,S,S,S,S,O,O,S,S,S,S,S,S,S],
+  [S,O,O,O,O,O,O,O,O,O,O,O,O,O,O,S],
+  [S,O,O,O,O,O,O,O,O,O,O,O,O,O,O,S],
+  [S,O,O,R,O,O,O,O,O,O,O,O,R,O,O,S],
+  [S,O,O,O,O,O,O,C,O,O,O,O,O,O,O,S],
+  [S,O,O,O,O,R,O,O,O,O,R,O,O,O,O,S],
+  [S,O,O,O,O,O,O,O,O,O,O,O,O,O,O,S],
+  [S,S,S,W,W,W,W,W,W,W,W,W,W,S,S,S],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+  [W,W,W,W,W,W,W,W,W,W,W,W,W,W,W,W],
+];
+
+// (3,2) Far East Valley — more rocky terrain
+const screen_3_2: number[][] = [
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [O,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,R,O,O,O,O,R,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,O,O,O,O,O,O,O,O,O,O,O,O,O,O,R],
+  [R,R,R,R,R,R,R,O,O,R,R,R,R,R,R,R],
+];
+
+// (0,6) Dungeon entrance interiors — these are cave interiors for future dungeons
+// We'll use y >= 100 for dungeon entrance cave interiors
+// For now, the caves on the overworld just show "DUNGEON X AHEAD" messages
+
+// ===========================================================================================
+// DUNGEON 1 ROOM TEMPLATES (unchanged from original)
+// ===========================================================================================
+
+function dungeonRoom(doors: { n?: boolean; s?: boolean; e?: boolean; w?: boolean; nLocked?: boolean; sLocked?: boolean; eLocked?: boolean; wLocked?: boolean }, 
+  innerPattern?: (tiles: number[][]) => void): number[][] {
+  const t: number[][] = [];
+  for (let r = 0; r < 11; r++) {
+    t[r] = [];
+    for (let c = 0; c < 16; c++) {
+      if (r < 2 || r > 8 || c < 2 || c > 13) {
+        t[r][c] = X;
+      } else {
+        t[r][c] = F;
+      }
+    }
+  }
+  if (doors.n) { t[0][7] = F; t[0][8] = F; t[1][7] = F; t[1][8] = F; }
+  if (doors.nLocked) { t[0][7] = L; t[0][8] = L; t[1][7] = F; t[1][8] = F; }
+  if (doors.s) { t[9][7] = F; t[9][8] = F; t[10][7] = F; t[10][8] = F; }
+  if (doors.sLocked) { t[9][7] = L; t[9][8] = L; t[10][7] = F; t[10][8] = F; }
+  if (doors.e) { t[4][14] = F; t[4][15] = F; t[5][14] = F; t[5][15] = F; t[6][14] = F; t[6][15] = F; }
+  if (doors.eLocked) { t[4][14] = L; t[4][15] = L; t[5][14] = F; t[5][15] = F; t[6][14] = L; t[6][15] = L; }
+  if (doors.w) { t[4][0] = F; t[4][1] = F; t[5][0] = F; t[5][1] = F; t[6][0] = F; t[6][1] = F; }
+  if (doors.wLocked) { t[4][0] = L; t[4][1] = L; t[5][0] = F; t[5][1] = F; t[6][0] = L; t[6][1] = L; }
+  if (innerPattern) innerPattern(t);
+  return t;
+}
+
+const d1_entrance = dungeonRoom({ nLocked: true, s: true, e: true, w: true }, (t) => {
+  t[3][3] = X; t[3][5] = X; t[3][7] = X; t[3][8] = X; t[3][10] = X; t[3][12] = X;
+  t[7][3] = X; t[7][5] = X; t[7][7] = X; t[7][8] = X; t[7][10] = X; t[7][12] = X;
+  t[9][7] = ST; t[9][8] = ST;
+  t[10][7] = ST; t[10][8] = ST;
+});
+
+const d1_keese_room = dungeonRoom({ e: true }, (t) => {});
+
+const d1_stalfos_east = dungeonRoom({ w: true }, (t) => {
+  t[4][5] = X; t[4][10] = X;
+  t[6][5] = X; t[6][10] = X;
+});
+
+const d1_stalfos_above = dungeonRoom({ n: true, s: true }, (t) => {
+  t[3][4] = X; t[3][11] = X;
+  t[7][4] = X; t[7][11] = X;
+});
+
+const d1_stalfos_key = dungeonRoom({ s: true, e: true, w: true }, (t) => {
+  t[3][4] = X; t[3][5] = X; t[3][10] = X; t[3][11] = X;
+  t[7][4] = X; t[7][5] = X; t[7][10] = X; t[7][11] = X;
+  t[0][7] = B; t[0][8] = B;
+  t[1][7] = F; t[1][8] = F;
+});
+
+const d1_compass = dungeonRoom({ w: true }, (t) => {
+  t[0][7] = B; t[0][8] = B;
+  t[1][7] = F; t[1][8] = F;
+});
+
+const d1_map_room = dungeonRoom({ s: true, n: true, e: true, w: true }, (t) => {
+  t[4][5] = X; t[4][10] = X;
+  t[6][5] = X; t[6][10] = X;
+});
+
+const d1_gel_block = dungeonRoom({ e: true, s: true, wLocked: true }, (t) => {
+  t[5][7] = R;
+});
+
+const d1_oldman = dungeonRoom({ e: true }, (t) => {});
+
+const d1_stalfos_narrow = dungeonRoom({ s: true, nLocked: true }, (t) => {
+  t[3][3] = X; t[3][4] = X; t[3][11] = X; t[3][12] = X;
+  t[5][5] = X; t[5][10] = X;
+  t[7][3] = X; t[7][4] = X; t[7][11] = X; t[7][12] = X;
+});
+
+const d1_goriya = dungeonRoom({ s: true, wLocked: true }, (t) => {
+  t[3][4] = X; t[3][11] = X;
+  t[7][4] = X; t[7][11] = X;
+});
+
+const d1_blade_trap = dungeonRoom({ e: true }, (t) => {
+  t[2][2] = X; t[2][13] = X;
+  t[8][2] = X; t[8][13] = X;
+  t[5][4] = R;
+  t[5][3] = ST;
+});
+
+const d1_boomerang = dungeonRoom({ s: true, w: true, eLocked: true }, (t) => {
+  t[3][5] = X; t[3][10] = X;
+  t[7][5] = X; t[7][10] = X;
+});
+
+const d1_wallmaster = dungeonRoom({ w: true, nLocked: true }, (t) => {
+  t[3][4] = X; t[3][11] = X;
+  t[7][4] = X; t[7][11] = X;
+});
+
+const d1_boss = dungeonRoom({ s: true, e: true }, (t) => {
+  t[3][4] = X; t[3][11] = X;
+  t[7][4] = X; t[7][11] = X;
+});
+
+const d1_triforce = dungeonRoom({ w: true }, (t) => {
+  t[3][5] = X; t[3][10] = X;
+  t[7][5] = X; t[7][10] = X;
+});
+
+// ===========================================================================================
+// DUNGEON ENTRANCE CAVE INTERIORS — for future dungeons 2-9
+// Using y=100+ to avoid coordinate conflicts with dungeon 1 rooms
+// ===========================================================================================
+
+const dungeon_entrance_interior: number[][] = [
+  [X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,ST,ST,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,X,X,X,X,X,X,ST,ST,X,X,X,X,X,X,X],
+];
+
+// Potion shop interior
+const screen_potion_shop: number[][] = [
+  [X,X,X,X,X,X,X,X,X,X,X,X,X,X,X,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,F,F,F,F,F,F,F,F,F,F,F,F,F,F,X],
+  [X,X,X,X,X,X,X,ST,ST,X,X,X,X,X,X,X],
+];
+
+// ===========================================================================================
+// BUILD WORLD MAP — assembles all rooms with exits, enemies, items, warps
+// ===========================================================================================
+
+export function buildWorldMap(): Map<string, Room> {
+  const rooms = new Map<string, Room>();
+
+  // ===== OVERWORLD =====
+
+  // Start screen (0,0) — paths lead in all directions
+  rooms.set('0,0', makeRoom(screen_0_0,
+    [],
+    [createItem('rupee', 8, 4), createItem('heart', 14, 8), createItem('rupee', 14, 9)],
+    { up: { screenX: 0, screenY: -1 }, right: { screenX: 1, screenY: 0 }, left: { screenX: -1, screenY: 0 }, down: { screenX: 0, screenY: 2 } },
+    [],
+    [{ tileCol: 12, tileRow: 3, targetScreen: { x: 0, y: 1 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Old man cave (0,1) — sword gift (NES: old man flanked by two fires)
+  // FIX 3/4: exit gap at bottom, scroll transition (no teleport), roomType 'cave' for brown walls
+  rooms.set('0,1', makeRoom(screen_oldman,
+    [],
+    // BUG 1: Sword at row 3 — visible between old man (row 2) and Link spawn (row 5)
+    // Was at (7,5) which coincides with Link's spawn point and gets collected immediately
+    [createItem('sword', 7, 3)],
+    { down: { screenX: 0, screenY: 0 } }, // FIX 4: southward screen transition exits to overworld
+    [createNPC('old_man', 7, 2, 'IT IS DANGEROUS TO GO ALONE! TAKE THIS.', 'sword'),
+     createNPC('fire', 4, 2, ''),
+     createNPC('fire', 10, 2, '')],
+    [], // no instant warps — exit via normal screen transition
+    'cave' // FIX 3: use cave wall palette (#8B4513 brown, not dungeon blue)
+  ));
+
+  // North of start (0,-1) — cave to dungeon 1, exits to NW and NE
+  rooms.set('0,-1', makeRoom(screen_0_n1,
+    [createEnemy('moblin', 4, 5), createEnemy('moblin', 11, 5), createEnemy('leever', 7, 7)],
+    [createItem('heart', 7, 6), createItem('fairy', 2, 8)],
+    { down: { screenX: 0, screenY: 0 }, left: { screenX: -1, screenY: -1 }, right: { screenX: 1, screenY: -1 } },
+    [],
+    [{ tileCol: 7, tileRow: 2, targetScreen: { x: 0, y: -2 }, spawnX: 7 * 16, spawnY: 9 * 16 }]
+  ));
+
+  // East (1,0) — exits to many directions
+  rooms.set('1,0', makeRoom(screen_1_0,
+    [createEnemy('octorok', 6, 6), createEnemy('keese', 3, 2), createEnemy('keese', 12, 2), createEnemy('leever', 9, 4)],
+    [createItem('rupee', 7, 8), createItem('rupee', 8, 8), createItem('key', 13, 1), createItem('heart', 1, 1), createItem('rupee', 2, 1)],
+    { left: { screenX: 0, screenY: 0 }, right: { screenX: 2, screenY: 0 }, up: { screenX: 1, screenY: -1 }, down: { screenX: 1, screenY: 1 } }
+  ));
+
+  // Far east (2,0) — Lynel guards this area
+  rooms.set('2,0', makeRoom(screen_2_0,
+    [createEnemy('lynel', 7, 5), createEnemy('stalfos', 4, 3), createEnemy('stalfos', 11, 7)],
+    [createItem('heart', 7, 5), createItem('key', 7, 8)],
+    { left: { screenX: 1, screenY: 0 }, right: { screenX: 3, screenY: 0 }, down: { screenX: 2, screenY: 1 } }
+  ));
+
+  // West (-1,0) — exits left to shop
+  rooms.set('-1,0', makeRoom(screen_n1_0,
+    [createEnemy('stalfos', 5, 4), createEnemy('stalfos', 10, 6), createEnemy('keese', 7, 8), createEnemy('keese', 9, 3)],
+    [createItem('rupee', 7, 5), createItem('heart', 3, 5), createItem('fairy', 12, 8), createItem('rupee', 6, 10), createItem('heart', 9, 10)],
+    { right: { screenX: 0, screenY: 0 }, left: { screenX: -2, screenY: 1 }, down: { screenX: -1, screenY: 1 } },
+    [],
+    [{ tileCol: 7, tileRow: 2, targetScreen: { x: -2, y: 0 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // South lakeside (0,2) — scenic lake with fairy cave
+  rooms.set('0,2', makeRoom(screen_0_2,
+    [createEnemy('octorok', 3, 3), createEnemy('leever', 12, 3), createEnemy('keese', 10, 1)],
+    [createItem('rupee', 2, 2), createItem('rupee', 13, 2)],
+    { up: { screenX: 0, screenY: 0 }, left: { screenX: -1, screenY: 2 }, right: { screenX: 1, screenY: 2 }, down: { screenX: 0, screenY: 4 } },
+    [],
+    [{ tileCol: 14, tileRow: 7, targetScreen: { x: 0, y: 3 }, spawnX: 7 * 16, spawnY: 9 * 16 }]
+  ));
+
+  // Fairy fountain cave
+  rooms.set('0,3', makeRoom(screen_fairy_cave,
+    [],
+    [createItem('fairy', 7, 4), createItem('fairy', 8, 4), createItem('heart', 7, 8)],
+    { down: { screenX: 0, screenY: 2 } },
+    [],
+    [],
+    'cave'
+  ));
+
+  // Northwest forest maze (-1,-1) — connects to more NW areas
+  rooms.set('-1,-1', makeRoom(screen_n1_n1,
+    [createEnemy('moblin', 3, 3), createEnemy('moblin', 10, 7), createEnemy('stalfos', 7, 5), createEnemy('keese', 5, 8)],
+    [createItem('key', 13, 5), createItem('rupee', 1, 9), createItem('heart', 14, 7), createItem('rupee', 14, 8)],
+    { right: { screenX: 0, screenY: -1 }, down: { screenX: -1, screenY: 0 }, left: { screenX: -2, screenY: -1 } }
+  ));
+
+  // Shop cave (-2,0) — sells bombs, candle, shield
+  // FIX 5: fixed NES text, added flames, roomType 'cave', scroll exit
+  rooms.set('-2,0', makeRoom(screen_shop,
+    [],
+    [],
+    { down: { screenX: -1, screenY: 0 } }, // FIX 4 style: scroll transition on exit
+    [createMerchant(7, 2, "BUY SOMETHIN' WILL YA!", [  // FIX 5: NES-accurate text with apostrophe
+      { type: 'bomb_pickup', cost: 20, sold: false },
+      { type: 'candle', cost: 60, sold: false },
+      { type: 'shield', cost: 30, sold: false },
+    ]),
+     createNPC('fire', 3, 2, ''),   // FIX 5: flames flanking merchant
+     createNPC('fire', 11, 2, '')],
+    [], // no instant warps — use screen transition exit
+    'cave' // FIX 3/5: brown cave palette for shop
+  ));
+
+  // Northeast canyon (1,-1)
+  rooms.set('1,-1', makeRoom(screen_1_n1,
+    [createEnemy('lynel', 7, 5), createEnemy('darknut', 4, 3), createEnemy('darknut', 11, 7)],
+    [createItem('heart_container', 7, 5), createItem('red_rupee', 3, 1), createItem('rupee', 12, 9), createItem('fairy', 1, 8), createItem('red_rupee', 2, 9)],
+    { left: { screenX: 0, screenY: -1 }, down: { screenX: 1, screenY: 0 }, right: { screenX: 2, screenY: -1 } }
+  ));
+
+  // River crossing (-1,1) — bridge over water
+  rooms.set('-1,1', makeRoom(screen_n1_1,
+    [createEnemy('octorok', 2, 1), createEnemy('octorok', 13, 1), createEnemy('leever', 3, 8)],
+    [createItem('rupee', 7, 4), createItem('rupee', 8, 4), createItem('heart', 7, 6)],
+    { right: { screenX: 0, screenY: 0 }, left: { screenX: -2, screenY: 1 }, down: { screenX: -1, screenY: 2 } }
+  ));
+
+  // Desert screen (2,-1) — sandy with cave to desert old man
+  rooms.set('2,-1', makeRoom(screen_2_n1,
+    [createEnemy('leever', 5, 3), createEnemy('leever', 10, 5), createEnemy('octorok', 8, 8)],
+    [createItem('rupee', 5, 5), createItem('rupee', 10, 3)],
+    { left: { screenX: 1, screenY: -1 }, right: { screenX: 3, screenY: -1 } },
+    [],
+    [{ tileCol: 7, tileRow: 7, targetScreen: { x: 0, y: 102 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Desert old man cave interior (0,102) — hint giver
+  rooms.set('0,102', makeRoom(screen_hidden_cave,
+    [],
+    [createItem('red_rupee', 5, 5), createItem('red_rupee', 10, 5)],
+    {},
+    [createNPC('old_man', 7, 3, 'DODONGO DISLIKES SMOKE.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: 2, y: -1 }, spawnX: 7 * 16, spawnY: 7 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: 2, y: -1 }, spawnX: 8 * 16, spawnY: 7 * 16 }]
+  ));
+
+  // Graveyard (1,1)
+  rooms.set('1,1', makeRoom(screen_1_1,
+    [createEnemy('stalfos', 3, 3), createEnemy('stalfos', 12, 3), createEnemy('stalfos', 7, 5), createEnemy('keese', 5, 7), createEnemy('keese', 10, 7)],
+    [createItem('heart', 7, 1), createItem('rupee', 3, 9), createItem('red_rupee', 12, 9)],
+    { up: { screenX: 1, screenY: 0 }, left: { screenX: 0, screenY: 0 }, right: { screenX: 2, screenY: 1 }, down: { screenX: 1, screenY: 2 } }
+  ));
+
+  // Mountain pass (1,2) — south of graveyard, hidden cave
+  rooms.set('1,2', makeRoom(screen_1_2,
+    [createEnemy('moblin', 5, 3), createEnemy('moblin', 10, 6), createEnemy('darknut', 7, 5)],
+    [createItem('red_rupee', 7, 4), createItem('heart', 3, 1)],
+    { up: { screenX: 1, screenY: 1 }, right: { screenX: 2, screenY: 2 }, down: { screenX: 1, screenY: 4 } },
+    [],
+    [{ tileCol: 7, tileRow: 8, targetScreen: { x: 1, y: 3 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Hidden treasure cave (1,3)
+  rooms.set('1,3', makeRoom(screen_hidden_cave,
+    [],
+    [createItem('red_rupee', 5, 5), createItem('red_rupee', 7, 5), createItem('red_rupee', 9, 5)],
+    {},
+    [createNPC('old_man', 7, 3, 'PAY ME FOR THE DOOR REPAIR CHARGE.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: 1, y: 2 }, spawnX: 7 * 16, spawnY: 8 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: 1, y: 2 }, spawnX: 8 * 16, spawnY: 8 * 16 }]
+  ));
+
+  // East wasteland (2,1) — tough enemies
+  rooms.set('2,1', makeRoom(screen_2_1,
+    [createEnemy('lynel', 7, 5), createEnemy('darknut', 4, 4), createEnemy('darknut', 10, 6)],
+    [createItem('red_rupee', 7, 5), createItem('red_rupee', 8, 5), createItem('heart_container', 7, 1)],
+    { left: { screenX: 1, screenY: 1 }, down: { screenX: 2, screenY: 2 } }
+  ));
+
+  // ===== NEW OVERWORLD SCREENS =====
+
+  // (-2,1) Deep Western Forest — cave leads to second shop
+  rooms.set('-2,1', makeRoom(screen_n2_1,
+    [createEnemy('moblin', 3, 3), createEnemy('moblin', 12, 3), createEnemy('octorok', 7, 5)],
+    [createItem('rupee', 5, 2), createItem('heart', 10, 8)],
+    { right: { screenX: -1, screenY: 1 }, left: { screenX: -3, screenY: 1 }, down: { screenX: -2, screenY: 2 } },
+    [],
+    [{ tileCol: 7, tileRow: 7, targetScreen: { x: 0, y: 103 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Western forest shop cave (0,103) — sells keys and hearts
+  rooms.set('0,103', makeRoom(screen_shop,
+    [],
+    [],
+    {},
+    [createMerchant(7, 3, 'BUY SOMETHIN WILL YA!', [
+      { type: 'key', cost: 80, sold: false },
+      { type: 'bomb_pickup', cost: 20, sold: false },
+      { type: 'heart_container', cost: 100, sold: false },
+    ])],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -2, y: 1 }, spawnX: 7 * 16, spawnY: 7 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -2, y: 1 }, spawnX: 8 * 16, spawnY: 7 * 16 }]
+  ));
+
+  // (-3,0) Far West Forest Edge — cave with old man hint
+  rooms.set('-3,0', makeRoom(screen_n3_0,
+    [createEnemy('octorok', 5, 3), createEnemy('octorok', 10, 7), createEnemy('keese', 8, 5)],
+    [createItem('rupee', 3, 5)],
+    { right: { screenX: -2, screenY: 1 }, left: { screenX: -4, screenY: 0 }, down: { screenX: -3, screenY: 1 } },
+    [],
+    [{ tileCol: 13, tileRow: 8, targetScreen: { x: 0, y: 104 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Hint cave (0,104)
+  rooms.set('0,104', makeRoom(screen_hidden_cave,
+    [],
+    [createItem('rupee', 7, 7)],
+    {},
+    [createNPC('old_man', 7, 3, 'SPECTACLE ROCK IS AN ENTRANCE TO DEATH MOUNTAIN.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -3, y: 0 }, spawnX: 13 * 16, spawnY: 8 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -3, y: 0 }, spawnX: 13 * 16, spawnY: 8 * 16 }]
+  ));
+
+  // (-3,1) Western River Valley
+  rooms.set('-3,1', makeRoom(screen_n3_1,
+    [createEnemy('octorok', 1, 3), createEnemy('leever', 14, 5), createEnemy('octorok', 12, 8)],
+    [createItem('rupee', 7, 3), createItem('heart', 7, 6)],
+    { up: { screenX: -3, screenY: 0 }, right: { screenX: -2, screenY: 1 }, down: { screenX: -3, screenY: 2 } }
+  ));
+
+  // (-2,2) Southwest Meadow
+  rooms.set('-2,2', makeRoom(screen_n2_2,
+    [createEnemy('octorok', 4, 3), createEnemy('octorok', 11, 7), createEnemy('keese', 7, 5)],
+    [createItem('rupee', 8, 3), createItem('rupee', 7, 7)],
+    { up: { screenX: -2, screenY: 1 }, right: { screenX: -1, screenY: 2 }, left: { screenX: -3, screenY: 2 }, down: { screenX: -2, screenY: 3 } }
+  ));
+
+  // (-1,2) Southern Forest Path
+  rooms.set('-1,2', makeRoom(screen_n1_2,
+    [createEnemy('moblin', 3, 4), createEnemy('moblin', 12, 6)],
+    [createItem('rupee', 7, 3), createItem('heart', 8, 7)],
+    { up: { screenX: -1, screenY: 1 }, right: { screenX: 0, screenY: 2 }, left: { screenX: -2, screenY: 2 }, down: { screenX: -1, screenY: 3 } }
+  ));
+
+  // (0,4) South Beach / Coast
+  rooms.set('0,4', makeRoom(screen_0_4,
+    [createEnemy('octorok', 5, 2), createEnemy('leever', 10, 3)],
+    [createItem('rupee', 7, 2), createItem('red_rupee', 3, 4)],
+    { up: { screenX: 0, screenY: 2 }, left: { screenX: -1, screenY: 4 }, right: { screenX: 1, screenY: 4 }, down: { screenX: 0, screenY: 5 } }
+  ));
+
+  // (-1,3) Southwest Lake — island with dungeon 4 cave entrance hint
+  rooms.set('-1,3', makeRoom(screen_n1_3,
+    [createEnemy('octorok', 1, 3), createEnemy('octorok', 14, 8)],
+    [createItem('heart', 7, 3), createItem('rupee', 7, 6)],
+    { up: { screenX: -1, screenY: 2 }, down: { screenX: -1, screenY: 4 } },
+    [],
+    [{ tileCol: 7, tileRow: 5, targetScreen: { x: 0, y: 105 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Island cave (0,105) — heart container reward
+  rooms.set('0,105', makeRoom(screen_hidden_cave,
+    [],
+    [createItem('heart_container', 7, 5), createItem('red_rupee', 5, 7), createItem('red_rupee', 9, 7)],
+    {},
+    [createNPC('old_man', 7, 3, 'TAKE ANY ROAD YOU WANT.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -1, y: 3 }, spawnX: 7 * 16, spawnY: 5 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -1, y: 3 }, spawnX: 8 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // (-1,4) Southern Ruins
+  rooms.set('-1,4', makeRoom(screen_n1_4,
+    [createEnemy('stalfos', 4, 3), createEnemy('stalfos', 11, 3), createEnemy('keese', 7, 5)],
+    [createItem('rupee', 4, 4), createItem('rupee', 11, 4), createItem('heart', 7, 6)],
+    { up: { screenX: -1, screenY: 3 }, right: { screenX: 0, screenY: 4 }, down: { screenX: -1, screenY: 5 } }
+  ));
+
+  // (2,2) Eastern Cliffs — Dungeon 2 entrance area (Moon)
+  rooms.set('2,2', makeRoom(screen_2_2,
+    [createEnemy('darknut', 5, 3), createEnemy('darknut', 10, 7), createEnemy('moblin', 7, 5)],
+    [createItem('red_rupee', 3, 1), createItem('heart', 12, 9)],
+    { up: { screenX: 2, screenY: 1 }, left: { screenX: 1, screenY: 2 }, right: { screenX: 3, screenY: 2 }, down: { screenX: 2, screenY: 3 } },
+    [],
+    [{ tileCol: 7, tileRow: 5, targetScreen: { x: 0, y: 106 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Dungeon 2 entrance cave (0,106)
+  rooms.set('0,106', makeRoom(dungeon_entrance_interior,
+    [],
+    [],
+    {},
+    [createNPC('old_man', 7, 3, 'DUNGEON 2: THE MOON. BEWARE THE DODONGO!')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: 2, y: 2 }, spawnX: 7 * 16, spawnY: 5 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: 2, y: 2 }, spawnX: 8 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // (3,0) Mountain Base East
+  rooms.set('3,0', makeRoom(screen_3_0,
+    [createEnemy('lynel', 7, 5), createEnemy('moblin', 4, 3), createEnemy('moblin', 11, 7)],
+    [createItem('rupee', 7, 8), createItem('heart', 7, 2)],
+    { left: { screenX: 2, screenY: 0 }, right: { screenX: 4, screenY: 0 }, up: { screenX: 3, screenY: -1 }, down: { screenX: 3, screenY: 1 } }
+  ));
+
+  // (3,1) Eastern Shore
+  rooms.set('3,1', makeRoom(screen_3_1,
+    [createEnemy('octorok', 3, 3), createEnemy('leever', 7, 7), createEnemy('octorok', 5, 5)],
+    [createItem('rupee', 2, 2), createItem('rupee', 3, 8), createItem('red_rupee', 7, 5)],
+    { up: { screenX: 3, screenY: 0 }, left: { screenX: 2, screenY: 1 }, down: { screenX: 3, screenY: 2 } }
+  ));
+
+  // (4,0) Far East Peninsula — secret cave, "EASTMOST PENNINSULA IS THE SECRET"
+  rooms.set('4,0', makeRoom(screen_4_0,
+    [],
+    [createItem('red_rupee', 3, 3), createItem('red_rupee', 12, 3), createItem('red_rupee', 3, 7), createItem('red_rupee', 12, 7)],
+    { left: { screenX: 3, screenY: 0 } },
+    [],
+    [{ tileCol: 7, tileRow: 5, targetScreen: { x: 0, y: 107 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Peninsula secret cave (0,107)
+  rooms.set('0,107', makeRoom(screen_hidden_cave,
+    [],
+    [createItem('heart_container', 7, 5)],
+    {},
+    [createNPC('old_man', 7, 3, 'EASTMOST PENNINSULA IS THE SECRET.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: 4, y: 0 }, spawnX: 7 * 16, spawnY: 5 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: 4, y: 0 }, spawnX: 8 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // (-2,-1) Northwest Mountain Approach
+  rooms.set('-2,-1', makeRoom(screen_n2_n1,
+    [createEnemy('moblin', 5, 4), createEnemy('moblin', 10, 6), createEnemy('darknut', 7, 5)],
+    [createItem('heart', 12, 9)],
+    { right: { screenX: -1, screenY: -1 }, left: { screenX: -3, screenY: -1 }, down: { screenX: -2, screenY: 1 } }
+  ));
+
+  // (-3,-1) Mountain Pass West — cave with hint
+  rooms.set('-3,-1', makeRoom(screen_n3_n1,
+    [createEnemy('darknut', 5, 3), createEnemy('darknut', 10, 7), createEnemy('lynel', 7, 5)],
+    [createItem('red_rupee', 7, 2)],
+    { right: { screenX: -2, screenY: -1 }, left: { screenX: -4, screenY: -1 }, down: { screenX: -3, screenY: 0 } },
+    [],
+    [{ tileCol: 7, tileRow: 7, targetScreen: { x: 0, y: 108 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Mountain cave hint (0,108) — dungeon 5 hint
+  rooms.set('0,108', makeRoom(screen_hidden_cave,
+    [],
+    [createItem('red_rupee', 7, 7)],
+    {},
+    [createNPC('old_man', 7, 3, 'DIG AT THE DEAD END TO FIND SECRETS.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -3, y: -1 }, spawnX: 7 * 16, spawnY: 7 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -3, y: -1 }, spawnX: 8 * 16, spawnY: 7 * 16 }]
+  ));
+
+  // (3,-1) Northeast Mountains
+  rooms.set('3,-1', makeRoom(screen_3_n1,
+    [createEnemy('lynel', 7, 5), createEnemy('darknut', 4, 3), createEnemy('darknut', 11, 7)],
+    [createItem('red_rupee', 7, 2), createItem('heart', 7, 8)],
+    { left: { screenX: 2, screenY: -1 }, right: { screenX: 4, screenY: -1 }, down: { screenX: 3, screenY: 0 } }
+  ));
+
+  // (4,-1) Far Northeast — Dungeon 3 entrance area (Manji)
+  rooms.set('4,-1', makeRoom(screen_4_n1,
+    [createEnemy('darknut', 5, 3), createEnemy('darknut', 10, 7), createEnemy('wizzrobe', 7, 5)],
+    [createItem('red_rupee', 3, 2), createItem('red_rupee', 12, 8)],
+    { left: { screenX: 3, screenY: -1 } },
+    [],
+    [{ tileCol: 7, tileRow: 4, targetScreen: { x: 0, y: 109 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Dungeon 3 entrance cave (0,109) 
+  rooms.set('0,109', makeRoom(dungeon_entrance_interior,
+    [],
+    [],
+    {},
+    [createNPC('old_man', 7, 3, 'DUNGEON 3: THE MANJI. MASTER USING IT AND YOU CAN HAVE THIS.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: 4, y: -1 }, spawnX: 7 * 16, spawnY: 4 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: 4, y: -1 }, spawnX: 8 * 16, spawnY: 4 * 16 }]
+  ));
+
+  // (-4,0) Far West Dead End — Potion shop entrance area
+  rooms.set('-4,0', makeRoom(screen_n4_0,
+    [createEnemy('octorok', 3, 5), createEnemy('octorok', 12, 5)],
+    [createItem('rupee', 4, 4), createItem('rupee', 11, 6)],
+    { right: { screenX: -3, screenY: 0 }, up: { screenX: -4, screenY: -1 } },
+    [],
+    [{ tileCol: 7, tileRow: 8, targetScreen: { x: 0, y: 110 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Potion shop (0,110) — sells potions (hearts)
+  rooms.set('0,110', makeRoom(screen_potion_shop,
+    [],
+    [],
+    {},
+    [createMerchant(7, 3, 'BOY, THIS IS REALLY EXPENSIVE!', [
+      { type: 'heart_container', cost: 150, sold: false },
+      { type: 'bomb_pickup', cost: 10, sold: false },
+    ])],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -4, y: 0 }, spawnX: 7 * 16, spawnY: 8 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -4, y: 0 }, spawnX: 8 * 16, spawnY: 8 * 16 }]
+  ));
+
+  // (0,5) Southern Peninsula — Dungeon 4 entrance (Snake)
+  rooms.set('0,5', makeRoom(screen_0_5,
+    [createEnemy('leever', 5, 3), createEnemy('leever', 10, 3), createEnemy('octorok', 7, 4)],
+    [createItem('red_rupee', 3, 1), createItem('heart', 12, 1)],
+    { up: { screenX: 0, screenY: 4 } },
+    [],
+    [{ tileCol: 7, tileRow: 5, targetScreen: { x: 0, y: 111 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Dungeon 4 entrance cave (0,111)
+  rooms.set('0,111', makeRoom(dungeon_entrance_interior,
+    [],
+    [],
+    {},
+    [createNPC('old_man', 7, 3, 'DUNGEON 4: THE SNAKE. WALK INTO THE WATERFALL.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: 0, y: 5 }, spawnX: 7 * 16, spawnY: 5 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: 0, y: 5 }, spawnX: 8 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // (-4,-1) Death Mountain Approach — Dungeon 5 entrance (Lizard)
+  rooms.set('-4,-1', makeRoom(screen_n4_n1,
+    [createEnemy('lynel', 7, 5), createEnemy('wizzrobe', 4, 3), createEnemy('wizzrobe', 10, 7)],
+    [createItem('red_rupee', 7, 2)],
+    { right: { screenX: -3, screenY: -1 }, down: { screenX: -4, screenY: 0 } },
+    [],
+    [{ tileCol: 7, tileRow: 4, targetScreen: { x: 0, y: 112 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Dungeon 5 entrance cave (0,112)
+  rooms.set('0,112', makeRoom(dungeon_entrance_interior,
+    [],
+    [],
+    {},
+    [createNPC('old_man', 7, 3, 'DUNGEON 5: THE LIZARD. THERE ARE SECRETS WHERE FAIRIES DONT LIVE.')],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -4, y: -1 }, spawnX: 7 * 16, spawnY: 4 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -4, y: -1 }, spawnX: 8 * 16, spawnY: 4 * 16 }]
+  ));
+
+  // (-3,2) Western Swamp
+  rooms.set('-3,2', makeRoom(screen_n3_2,
+    [createEnemy('leever', 5, 3), createEnemy('leever', 10, 7), createEnemy('octorok', 7, 5)],
+    [createItem('rupee', 7, 3), createItem('rupee', 7, 7)],
+    { up: { screenX: -3, screenY: 1 }, right: { screenX: -2, screenY: 2 } }
+  ));
+
+  // (2,3) Southeastern Ruins
+  rooms.set('2,3', makeRoom(screen_2_3,
+    [createEnemy('stalfos', 3, 3), createEnemy('stalfos', 12, 7), createEnemy('keese', 7, 5), createEnemy('keese', 5, 5)],
+    [createItem('red_rupee', 7, 5), createItem('heart', 7, 8)],
+    { up: { screenX: 2, screenY: 2 }, left: { screenX: 1, screenY: 2 } }
+  ));
+
+  // (-2,3) Western Coast
+  rooms.set('-2,3', makeRoom(screen_n2_3,
+    [createEnemy('octorok', 5, 2), createEnemy('leever', 10, 3)],
+    [createItem('rupee', 7, 2), createItem('rupee', 8, 3)],
+    { up: { screenX: -2, screenY: 2 } }
+  ));
+
+  // (1,4) Southeast Coast
+  rooms.set('1,4', makeRoom(screen_1_4,
+    [createEnemy('octorok', 5, 2), createEnemy('leever', 10, 3)],
+    [createItem('rupee', 7, 2), createItem('heart', 7, 4)],
+    { up: { screenX: 1, screenY: 2 }, left: { screenX: 0, screenY: 4 } }
+  ));
+
+  // (-1,5) Far South — hidden potion cave
+  rooms.set('-1,5', makeRoom(screen_n1_5,
+    [createEnemy('leever', 5, 3), createEnemy('leever', 10, 3)],
+    [createItem('red_rupee', 7, 2)],
+    { up: { screenX: -1, screenY: 4 } },
+    [],
+    [{ tileCol: 7, tileRow: 4, targetScreen: { x: 0, y: 113 }, spawnX: 7 * 16, spawnY: 5 * 16 }]
+  ));
+
+  // Far south potion cave (0,113) — secret shop
+  rooms.set('0,113', makeRoom(screen_potion_shop,
+    [],
+    [],
+    {},
+    [createMerchant(7, 3, 'THIS AINT CHEAP, FRIEND.', [
+      { type: 'heart_container', cost: 200, sold: false },
+      { type: 'shield', cost: 50, sold: false },
+    ])],
+    [{ tileCol: 7, tileRow: 10, targetScreen: { x: -1, y: 5 }, spawnX: 7 * 16, spawnY: 4 * 16 },
+     { tileCol: 8, tileRow: 10, targetScreen: { x: -1, y: 5 }, spawnX: 8 * 16, spawnY: 4 * 16 }]
+  ));
+
+  // (3,2) Far East Valley
+  rooms.set('3,2', makeRoom(screen_3_2,
+    [createEnemy('darknut', 5, 4), createEnemy('darknut', 10, 6), createEnemy('lynel', 7, 5)],
+    [createItem('red_rupee', 7, 2), createItem('red_rupee', 7, 8)],
+    { up: { screenX: 3, screenY: 1 }, left: { screenX: 2, screenY: 2 } }
+  ));
+
+  // ===== DUNGEON 1 — "The Eagle" (NES-accurate) =====
+
+  // Entrance (0,-2): stairs warp back to overworld
+  rooms.set('0,-2', makeRoom(d1_entrance,
+    [],
+    [],
+    { up: { screenX: 0, screenY: -3 }, left: { screenX: -1, screenY: -2 }, right: { screenX: 1, screenY: -2 } },
+    [],
+    [
+      { tileCol: 7, tileRow: 9, targetScreen: { x: 0, y: -1 }, spawnX: 7 * 16, spawnY: 3 * 16 },
+      { tileCol: 8, tileRow: 9, targetScreen: { x: 0, y: -1 }, spawnX: 7 * 16, spawnY: 3 * 16 },
+      { tileCol: 7, tileRow: 10, targetScreen: { x: 0, y: -1 }, spawnX: 7 * 16, spawnY: 3 * 16 },
+      { tileCol: 8, tileRow: 10, targetScreen: { x: 0, y: -1 }, spawnX: 7 * 16, spawnY: 3 * 16 },
+    ],
+    'dungeon'
+  ));
+
+  // West of entrance (-1,-2): 3 Keese → Key + Heart (FIX 10: 1 heart per enemy room)
+  rooms.set('-1,-2', makeRoom(d1_keese_room,
+    [createEnemy('keese', 5, 4), createEnemy('keese', 8, 6), createEnemy('keese', 11, 3)],
+    [createItem('key', 7, 5), createItem('heart', 3, 5)],
+    { right: { screenX: 0, screenY: -2 } },
+    [], [], 'dungeon'
+  ));
+
+  // East of entrance (1,-2): 5 Stalfos, Key + Heart (FIX 10)
+  rooms.set('1,-2', makeRoom(d1_stalfos_east,
+    [createEnemy('stalfos', 4, 3), createEnemy('stalfos', 7, 5), createEnemy('stalfos', 10, 4), createEnemy('stalfos', 6, 7), createEnemy('stalfos', 11, 6)],
+    [createItem('key', 7, 5), createItem('heart', 12, 5)],
+    { left: { screenX: 0, screenY: -2 } },
+    [], [], 'dungeon'
+  ));
+
+  // Above entrance (0,-3): 3 Stalfos + Heart (FIX 10)
+  rooms.set('0,-3', makeRoom(d1_stalfos_above,
+    [createEnemy('stalfos', 5, 4), createEnemy('stalfos', 8, 6), createEnemy('stalfos', 10, 3)],
+    [createItem('heart', 7, 5)],
+    { down: { screenX: 0, screenY: -2 }, up: { screenX: 0, screenY: -4 } },
+    [], [], 'dungeon'
+  ));
+
+  // 5 Stalfos + Key room (0,-4) — FIX 10: heart + fairy (d1_r4)
+  rooms.set('0,-4', makeRoom(d1_stalfos_key,
+    [createEnemy('stalfos', 4, 3), createEnemy('stalfos', 7, 5), createEnemy('stalfos', 10, 4), createEnemy('stalfos', 6, 7), createEnemy('stalfos', 11, 6)],
+    [createItem('key', 7, 5), createItem('heart', 3, 5), createItem('fairy', 12, 5)],
+    { down: { screenX: 0, screenY: -3 }, up: { screenX: 0, screenY: -6 }, right: { screenX: 1, screenY: -4 }, left: { screenX: -1, screenY: -4 } },
+    [], [], 'dungeon'
+  ));
+
+  // Compass room (1,-4) + Heart (FIX 10)
+  rooms.set('1,-4', makeRoom(d1_compass,
+    [createEnemy('keese', 3, 3), createEnemy('keese', 5, 5), createEnemy('keese', 7, 4), createEnemy('keese', 9, 6), createEnemy('keese', 11, 3), createEnemy('keese', 4, 7), createEnemy('keese', 10, 7), createEnemy('keese', 12, 5)],
+    [createItem('rupee', 12, 5), createItem('heart', 3, 5)],
+    { left: { screenX: 0, screenY: -4 }, up: { screenX: 1, screenY: -6 } },
+    [], [], 'dungeon'
+  ));
+
+  // West of stalfos key room (-1,-4) + Heart (FIX 10)
+  rooms.set('-1,-4', makeRoom(
+    dungeonRoom({ e: true, w: true, nLocked: true }, (t) => {
+      t[3][4] = X; t[3][11] = X;
+      t[7][4] = X; t[7][11] = X;
+    }),
+    [createEnemy('keese', 4, 3), createEnemy('keese', 6, 5), createEnemy('keese', 8, 4), createEnemy('keese', 10, 6), createEnemy('keese', 5, 7), createEnemy('keese', 11, 3)],
+    [createItem('heart', 7, 5)],
+    { right: { screenX: 0, screenY: -4 }, up: { screenX: -1, screenY: -5 } },
+    [], [], 'dungeon'
+  ));
+
+  // Gel push-block room (-1,-5) + Heart (FIX 10)
+  rooms.set('-1,-5', makeRoom(d1_gel_block,
+    [createEnemy('keese', 5, 4), createEnemy('keese', 8, 6), createEnemy('keese', 10, 3)],
+    [createItem('heart', 7, 5)],
+    { right: { screenX: -1, screenY: -4 }, left: { screenX: -2, screenY: -5 } },
+    [], [], 'dungeon'
+  ));
+
+  // Old Man room (-2,-5)
+  rooms.set('-2,-5', makeRoom(d1_oldman,
+    [],
+    [],
+    { right: { screenX: -1, screenY: -5 } },
+    [createNPC('old_man', 7, 4, 'EASTMOST PENNINSULA IS THE SECRET.')],
+    [], 'dungeon'
+  ));
+
+  // Gel/Map room (0,-6) — already has heart (FIX 10 ✓)
+  rooms.set('0,-6', makeRoom(d1_map_room,
+    [createEnemy('keese', 4, 3), createEnemy('keese', 7, 5), createEnemy('keese', 10, 4), createEnemy('keese', 6, 7), createEnemy('keese', 11, 6)],
+    [createItem('heart', 10, 5)],
+    { down: { screenX: 0, screenY: -4 }, up: { screenX: 0, screenY: -7 }, right: { screenX: 1, screenY: -6 }, left: { screenX: -1, screenY: -5 } },
+    [], [], 'dungeon'
+  ));
+
+  // Stalfos narrow walkway (0,-7) — FIX 10: heart + fairy (d1_r7)
+  rooms.set('0,-7', makeRoom(d1_stalfos_narrow,
+    [createEnemy('stalfos', 5, 4), createEnemy('stalfos', 8, 6), createEnemy('stalfos', 10, 3)],
+    [createItem('key', 7, 5), createItem('heart', 3, 5), createItem('fairy', 12, 5)],
+    { down: { screenX: 0, screenY: -6 }, up: { screenX: 0, screenY: -8 } },
+    [], [], 'dungeon'
+  ));
+
+  // Goriya room (0,-8) + Heart (FIX 10)
+  rooms.set('0,-8', makeRoom(d1_goriya,
+    [createEnemy('moblin', 5, 4), createEnemy('moblin', 8, 6), createEnemy('moblin', 10, 3)],
+    [createItem('key', 7, 5), createItem('heart', 12, 5)],
+    { down: { screenX: 0, screenY: -7 }, left: { screenX: -1, screenY: -8 } },
+    [], [], 'dungeon'
+  ));
+
+  // Blade Trap / Bow room (-1,-8) + Heart (FIX 10)
+  rooms.set('-1,-8', makeRoom(d1_blade_trap,
+    [createEnemy('blade_trap', 2, 2), createEnemy('blade_trap', 13, 2), createEnemy('blade_trap', 2, 8), createEnemy('blade_trap', 13, 8)],
+    [createItem('heart', 7, 5)],
+    { right: { screenX: 0, screenY: -8 } },
+    [], [], 'dungeon'
+  ));
+
+  // Boomerang room (1,-6) + Heart (FIX 10)
+  rooms.set('1,-6', makeRoom(d1_boomerang,
+    [createEnemy('moblin', 5, 4), createEnemy('moblin', 8, 6), createEnemy('moblin', 10, 3)],
+    [createItem('boomerang', 7, 3), createItem('heart', 12, 5)],
+    { down: { screenX: 1, screenY: -4 }, right: { screenX: 2, screenY: -6 } },
+    [], [], 'dungeon'
+  ));
+
+  // Wallmaster room (2,-6) + Heart (FIX 10)
+  rooms.set('2,-6', makeRoom(d1_wallmaster,
+    [createEnemy('wallmaster', 5, 4), createEnemy('wallmaster', 8, 6), createEnemy('wallmaster', 10, 3)],
+    [createItem('key', 7, 5), createItem('heart', 3, 5)],
+    { left: { screenX: 1, screenY: -6 }, up: { screenX: 2, screenY: -7 } },
+    [], [], 'dungeon'
+  ));
+
+  // Boss room (2,-7): Aquamentus
+  const bossRoom = makeRoom(d1_boss,
+    [],
+    [],
+    { down: { screenX: 2, screenY: -6 }, right: { screenX: 3, screenY: -7 } },
+    [], [], 'dungeon'
+  );
+  bossRoom.boss = {
+    type: 'aquamentus',
+    pos: { x: 10 * 16, y: 4 * 16 },
+    width: 32, height: 32,
+    direction: 'left',
+    health: 6, maxHealth: 6,
+    moveTimer: 0, attackTimer: 0,
+    dead: false, phase: 0, hurtTimer: 0,
+  };
+  rooms.set('2,-7', bossRoom);
+
+  // Triforce room (3,-7)
+  rooms.set('3,-7', makeRoom(d1_triforce,
+    [],
+    [createItem('triforce', 7, 5)],
+    { left: { screenX: 2, screenY: -7 } },
+    [], [], 'dungeon'
+  ));
+
+  // Post-process: ensure every scroll exit has walkable tiles on the destination edge
+  const SOLID_TILES = new Set([1, 2, 4, 7, 9, 10, 11, 12]);
+  for (const [, room] of rooms) {
+    for (const [dir, target] of Object.entries(room.exits)) {
+      if (!target) continue;
+      const destKey = `${target.screenX},${target.screenY}`;
+      const dest = rooms.get(destKey);
+      if (!dest) continue;
+      const t = dest.tiles;
+      // Open 2-tile gap on the arrival edge
+      if (dir === 'up') {
+        // Player arrives from bottom
+        if (SOLID_TILES.has(t[SCREEN_ROWS - 1][7])) t[SCREEN_ROWS - 1][7] = 0 as TileType;
+        if (SOLID_TILES.has(t[SCREEN_ROWS - 1][8])) t[SCREEN_ROWS - 1][8] = 0 as TileType;
+      } else if (dir === 'down') {
+        if (SOLID_TILES.has(t[0][7])) t[0][7] = 0 as TileType;
+        if (SOLID_TILES.has(t[0][8])) t[0][8] = 0 as TileType;
+      } else if (dir === 'left') {
+        if (SOLID_TILES.has(t[4][SCREEN_COLS - 1])) t[4][SCREEN_COLS - 1] = 0 as TileType;
+        if (SOLID_TILES.has(t[5][SCREEN_COLS - 1])) t[5][SCREEN_COLS - 1] = 0 as TileType;
+        if (SOLID_TILES.has(t[6][SCREEN_COLS - 1])) t[6][SCREEN_COLS - 1] = 0 as TileType;
+      } else if (dir === 'right') {
+        if (SOLID_TILES.has(t[4][0])) t[4][0] = 0 as TileType;
+        if (SOLID_TILES.has(t[5][0])) t[5][0] = 0 as TileType;
+        if (SOLID_TILES.has(t[6][0])) t[6][0] = 0 as TileType;
+      }
+    }
+  }
+
+  return rooms;
+}

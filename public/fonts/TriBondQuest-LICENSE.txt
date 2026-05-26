@@ -1,0 +1,30 @@
+Tri Bond Quest Elegant Font Pack
+
+This is the cleaner replacement font pack based on the more elegant reference: bold white glyphs, warm orange/gold UI, and smoother adventure-game styling.
+
+Included:
+- TriBondQuestElegant-Regular.ttf
+- tri-bond-quest-elegant.css
+- preview.png
+- ui-sample.html
+- glyph-map.txt
+
+Best use:
+- Number-bond circles
+- Game HUD labels
+- Title screens
+- Math prompt UI
+- NES-inspired but smoother modern fantasy interfaces
+
+Characters included:
+A-Z, a-z, 0-9, space, ?, !, ., comma, :, ;, -, _, =, +, /, \, <, >, [ ], { }, ( ), *, &, %, $, #, @, apostrophe, quote.
+
+Recommended node number CSS:
+font-family: 'Tri Bond Quest Elegant', system-ui, sans-serif;
+color: #fff8df;
+-webkit-text-stroke: 3px #8a5714;
+text-shadow: 0 2px 0 #8a5714, 0 4px 8px rgba(77,45,6,.35);
+letter-spacing: .045em;
+
+Important:
+A normal TTF font can only store glyph shapes, not the orange circle, gold border, glow, or drop shadow. Those visual effects are handled in CSS, which is included.

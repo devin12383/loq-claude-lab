@@ -1,0 +1,363 @@
+import { useEffect, useRef, useCallback, useState } from 'react';
+import { CANVAS_WIDTH, CANVAS_HEIGHT, SCALE } from '@/game/types';
+import { createInitialState, updateGame } from '@/game/engine';
+import { render, preloadSprites } from '@/game/renderer';
+import { GameState } from '@/game/types';
+import { initAudio, toggleMusic, toggleSfx, stopMusic, startJesterPlaylist } from '@/game/audio';
+import { launchBlockMathRoom } from '@/game/blockMath';
+import {
+  respawnState, deleteSlot, hasSaveInSlot, loadSave, loadProfile,
+  createProfileWithName, getLastSlot, setLastSlot, migrateLegacySaveIfNeeded,
+  applySave, SaveData,
+} from '@/game/save';
+
+const NUM_SLOTS = 3;
+
+// Sprint 19 Stream 4: build a placeholder SaveData blob from a fresh state
+// so a brand-new profile has a valid Profile.save the moment the kid hits
+// Enter on the name-entry screen. The first in-game saveGame overwrites
+// this with real progress; this exists so the slot picker shows the
+// right name + 0 hearts on a partial-name-entry refresh.
+function buildEmptySaveData(): SaveData {
+  return {
+    health: 8, maxHealth: 8,
+    rupees: 0, keys: 0, bombs: 0,
+    hasSword: false, hasFireSword: false,
+    hasBoomerang: true, hasIceBoomerang: false, hasMediumIceBoomerang: false,
+    hasShield: true, hasUpgradedShield: false, hasShieldUpgrade: false,
+    hasRedKey: false, hasBlueRing: false,
+    hasBow: false, arrows: 0,
+    arrowBurstCount: 0, arrowBurstCooldownEnd: 0,
+    seenPushHint: false, seenBombHint: false, seenArrowCooldownHint: false,
+    hasRaft: false, fireSwordTaken: false, bowTaken: false, raftTaken: false,
+    triforcePieces: [false, false, false, false, false, false, false, false, false],
+    knowsNumberBonds: false, knowsSpelling: false, spelledWords: [],
+    shieldDurability: 99, shieldMaxDurability: 99,
+    selectedItem: 'boomerang',
+    collectedItems: {}, deadEnemies: {}, unlockedDoors: {}, npcGiven: {},
+  };
+}
+
+export default function GameCanvas() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const stateRef = useRef<GameState>(createInitialState());
+  const keysRef = useRef<Set<string>>(new Set());
+  const rafRef = useRef<number>(0);
+  const audioInitRef = useRef(false);
+  const [musicOn, setMusicOn] = useState(true);
+  const [sfxOn, setSfxOn] = useState(true);
+
+  // Sprint 19 Stream 3: pick the slot. Filled → load profile + start playing
+  // in that slot. Empty → bounce to name entry; createProfileWithName fires
+  // when the kid submits a name.
+  const pickSlot = useCallback((slotIndex: number) => {
+    if (slotIndex < 0 || slotIndex >= NUM_SLOTS) return;
+    const state = stateRef.current;
+    if (hasSaveInSlot(slotIndex)) {
+      const save = loadSave(slotIndex);
+      if (save) applySave(state, save);
+      state.currentSlot = slotIndex;
+      state.gamePhase = 'playing';
+      state.titleFlow = undefined;
+      setLastSlot(slotIndex);
+    } else {
+      state.gamePhase = 'name_entry';
+      state.titleFlow = {
+        ...(state.titleFlow ?? {}),
+        nameTargetSlot: slotIndex,
+        nameBuffer: '',
+      };
+    }
+  }, []);
+
+  // Sprint 19 Stream 4: name-entry submit. Empty buffer → "PLAYER N".
+  // Writes a placeholder profile so the slot is "filled" before any
+  // in-game save fires; first real saveGame overwrites it.
+  const submitName = useCallback(() => {
+    const state = stateRef.current;
+    const flow = state.titleFlow ?? {};
+    const slot = flow.nameTargetSlot ?? 0;
+    const buf = (flow.nameBuffer ?? '').toUpperCase().trim();
+    const name = buf.length === 0 ? `PLAYER ${slot + 1}` : buf;
+    createProfileWithName(slot, name, buildEmptySaveData());
+    state.currentSlot = slot;
+    state.gamePhase = 'playing';
+    state.titleFlow = undefined;
+    setLastSlot(slot);
+  }, []);
+
+  // Reset to a fresh playable state in the CURRENT slot. Used by
+  // gameover-screen "N: NEW GAME" — wipes the current slot's save and
+  // starts over, keeping the same profile name (createProfileWithName
+  // re-writes with empty SaveData).
+  const resetCurrentSlotFresh = useCallback(() => {
+    const state = stateRef.current;
+    const slot = state.currentSlot;
+    const profile = slot >= 0 ? loadProfile(slot) : null;
+    const name = profile?.name ?? 'PLAYER';
+    if (slot >= 0) {
+      createProfileWithName(slot, name, buildEmptySaveData());
+    }
+    stateRef.current = createInitialState();
+    stateRef.current.currentSlot = slot;
+    stateRef.current.gamePhase = 'playing';
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      keysRef.current.add(key);
+
+      if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(e.key.toLowerCase()) || e.key === ' ') {
+        e.preventDefault();
+      }
+
+      if (!audioInitRef.current) {
+        initAudio();
+        audioInitRef.current = true;
+      }
+
+      const state = stateRef.current;
+      const phase = state.gamePhase;
+
+      // Sprint 19 Stream 2: any key on the title screen advances to slot picker.
+      if (phase === 'title') {
+        if (key === 'shift' || key === 'control' || key === 'alt' || key === 'meta') return;
+        state.gamePhase = 'slot_picker';
+        state.titleFlow = { highlightedSlot: getLastSlot(), pendingErase: null };
+        return;
+      }
+
+      // Sprint 19 Stream 3: slot-picker keyboard.
+      if (phase === 'slot_picker') {
+        const flow = state.titleFlow ?? {};
+        const hi = flow.highlightedSlot ?? 0;
+
+        // Erase confirm prompt is open: only Y/N respond.
+        if (flow.pendingErase !== null && flow.pendingErase !== undefined) {
+          if (key === 'y') {
+            deleteSlot(flow.pendingErase);
+            state.titleFlow = { highlightedSlot: flow.pendingErase, pendingErase: null };
+          } else if (key === 'n' || key === 'escape') {
+            state.titleFlow = { ...flow, pendingErase: null };
+          }
+          return;
+        }
+
+        if (key === 'arrowup' || key === 'w') {
+          state.titleFlow = { ...flow, highlightedSlot: (hi + NUM_SLOTS - 1) % NUM_SLOTS };
+        } else if (key === 'arrowdown' || key === 's') {
+          state.titleFlow = { ...flow, highlightedSlot: (hi + 1) % NUM_SLOTS };
+        } else if (key === '1' || key === '2' || key === '3') {
+          pickSlot(parseInt(key, 10) - 1);
+        } else if (key === 'enter' || key === 'z') {
+          pickSlot(hi);
+        } else if (key === 'e' || key === 'delete' || key === 'backspace') {
+          if (hasSaveInSlot(hi)) {
+            state.titleFlow = { ...flow, pendingErase: hi };
+          }
+        }
+        return;
+      }
+
+      // Sprint 19 Stream 4: name-entry keyboard.
+      if (phase === 'name_entry') {
+        const flow = state.titleFlow ?? {};
+        const buf = flow.nameBuffer ?? '';
+        if (key === 'enter') {
+          submitName();
+          return;
+        }
+        if (key === 'backspace') {
+          state.titleFlow = { ...flow, nameBuffer: buf.slice(0, -1) };
+          return;
+        }
+        if (key === 'escape') {
+          // Back to slot picker without saving anything.
+          state.gamePhase = 'slot_picker';
+          state.titleFlow = { highlightedSlot: flow.nameTargetSlot ?? 0, pendingErase: null };
+          return;
+        }
+        if (key.length === 1 && key >= 'a' && key <= 'z' && buf.length < 8) {
+          state.titleFlow = { ...flow, nameBuffer: (buf + key).toUpperCase() };
+          return;
+        }
+        return;
+      }
+
+      if (phase === 'win' && key === 'enter') {
+        // After the win screen, drop back to title so the kid can pick
+        // a slot fresh (or resume the same profile). Don't auto-clear
+        // their save — they earned the triforce, the slot picker shows
+        // their progress.
+        state.gamePhase = 'title';
+        state.titleFlow = undefined;
+        return;
+      }
+
+      if (phase === 'gameover') {
+        if (key === 'enter') {
+          stateRef.current = respawnState(state);
+        } else if (key === 'n') {
+          resetCurrentSlotFresh();
+        }
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      keysRef.current.delete(e.key.toLowerCase());
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
+  }, [pickSlot, submitName, resetCurrentSlotFresh]);
+
+  // Preload all GIF sprites once on mount so they are decoded before first draw.
+  useEffect(() => { preloadSprites(); }, []);
+
+  // Sprint 21 Item 8: developer escape hatches. window.debugBlockMath
+  // launches the Block Math Room directly (handy for testing layouts and
+  // submission flows without dying to Jester first). window.debugSpawnJester
+  // force-spawns Jester at the current screen so combat tuning doesn't
+  // wait on the 5-min cooldown / D2-clear gate. Both no-op if the game
+  // isn't in the 'playing' phase.
+  useEffect(() => {
+    type DbgWin = {
+      debugBlockMath?: (target?: 6 | 7 | 8) => void;
+      debugSpawnJester?: () => void;
+    };
+    const w = window as unknown as DbgWin;
+    w.debugBlockMath = (target?: 6 | 7 | 8) => {
+      const state = stateRef.current;
+      if (state.gamePhase !== 'playing') {
+        console.warn('debugBlockMath: not in playing phase');
+        return;
+      }
+      launchBlockMathRoom(state, target, {
+        screen: { x: state.currentScreen.x, y: state.currentScreen.y },
+        pos: { x: state.player.pos.x, y: state.player.pos.y },
+        entryDir: state.lastScreenEntryDir ?? null,
+      });
+    };
+    w.debugSpawnJester = () => {
+      const state = stateRef.current;
+      if (state.gamePhase !== 'playing') {
+        console.warn('debugSpawnJester: not in playing phase');
+        return;
+      }
+      // Bypass spawn timers + the D2-clear gate.
+      state.jesterRespawnAt = 0;
+      state.jesterSpawnDeadline = 0;
+      if (!state.player.triforcePieces[1]) {
+        state.player.triforcePieces[1] = true;
+      }
+      const room = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+      if (!room) return;
+      const screenW = 16 * 16;
+      const px = state.player.pos.x;
+      const py = state.player.pos.y;
+      const sx = px < screenW / 2 ? screenW - 16 : 16;
+      const sy = py < (11 * 16) / 2 ? (11 * 16) - 32 : 16;
+      state.jester = {
+        pos: { x: sx, y: sy },
+        width: 32, height: 32,
+        direction: 'down',
+        health: 7,
+        screenX: state.currentScreen.x,
+        screenY: state.currentScreen.y,
+        path: null, pathRecomputeAt: 0, knockback: null,
+      };
+      startJesterPlaylist();
+    };
+    return () => {
+      delete w.debugBlockMath;
+      delete w.debugSpawnJester;
+    };
+  }, []);
+
+  // Sprint 19 Stream 7: one-shot migration of any pre-Sprint-19 single-key
+  // save into slot 0 as "PLAYER 1". Idempotent — only fires when the
+  // legacy key exists AND loq_slot_0 is empty. On malformed legacy data
+  // it logs and bails (does NOT crash the title screen).
+  useEffect(() => { migrateLegacySaveIfNeeded(); }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    let lastTime = 0;
+    const FPS = 60;
+    const frameTime = 1000 / FPS;
+
+    const gameLoop = (timestamp: number) => {
+      const delta = timestamp - lastTime;
+      if (delta >= frameTime) {
+        lastTime = timestamp - (delta % frameTime);
+        updateGame(stateRef.current, keysRef.current);
+        render(ctx, stateRef.current);
+      }
+      rafRef.current = requestAnimationFrame(gameLoop);
+    };
+
+    rafRef.current = requestAnimationFrame(gameLoop);
+    return () => {
+      cancelAnimationFrame(rafRef.current);
+      stopMusic();
+    };
+  }, []);
+
+  return (
+    <div className="flex flex-col items-center gap-3">
+      <canvas
+        ref={canvasRef}
+        width={CANVAS_WIDTH}
+        height={CANVAS_HEIGHT}
+        className="border-2 border-border"
+        style={{
+          width: CANVAS_WIDTH * SCALE,
+          height: CANVAS_HEIGHT * SCALE,
+          imageRendering: 'pixelated',
+        }}
+      />
+
+      <div className="w-full max-w-[820px] rounded border border-border bg-card/70 p-3 text-xs text-foreground shadow-sm">
+        <div className="mb-2 font-mono text-sm">Controls</div>
+        <div className="grid grid-cols-2 gap-2 font-mono sm:grid-cols-3 lg:grid-cols-6">
+          <div className="rounded border border-border bg-background/80 px-2 py-1">Move: Arrow Keys</div>
+          <div className="rounded border border-border bg-background/80 px-2 py-1">Sword: Space</div>
+          <div className="rounded border border-border bg-background/80 px-2 py-1">Boomerang: L.Shift</div>
+          <div className="rounded border border-border bg-background/80 px-2 py-1">Bomb: L.Ctrl</div>
+          <div className="rounded border border-border bg-background/80 px-2 py-1">Buy/Talk: Z or Enter</div>
+          <div className="rounded border border-border bg-background/80 px-2 py-1">Start: Enter</div>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap justify-center gap-3">
+        <button
+          onClick={() => {
+            if (!audioInitRef.current) { initAudio(); audioInitRef.current = true; }
+            setMusicOn(toggleMusic());
+          }}
+          className="px-3 py-1 text-xs font-mono border border-border rounded bg-background text-foreground hover:bg-accent transition-colors"
+        >
+          🎵 Music: {musicOn ? 'ON' : 'OFF'}
+        </button>
+        <button
+          onClick={() => {
+            if (!audioInitRef.current) { initAudio(); audioInitRef.current = true; }
+            setSfxOn(toggleSfx());
+          }}
+          className="px-3 py-1 text-xs font-mono border border-border rounded bg-background text-foreground hover:bg-accent transition-colors"
+        >
+          🔊 SFX: {sfxOn ? 'ON' : 'OFF'}
+        </button>
+      </div>
+    </div>
+  );
+}

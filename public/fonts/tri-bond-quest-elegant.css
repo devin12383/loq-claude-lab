@@ -1,0 +1,31 @@
+@font-face {
+  font-family: 'Tri Bond Quest Elegant';
+  src: url('./TriBondQuestElegant-Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+.tbq-title,
+.tbq-number,
+.tbq-ui-text {
+  font-family: 'Tri Bond Quest Elegant', system-ui, sans-serif;
+  letter-spacing: 0.045em;
+}
+
+.tbq-number {
+  color: #fff8df;
+  -webkit-text-stroke: 3px #8a5714;
+  text-shadow:
+    0 2px 0 #8a5714,
+    0 4px 8px rgba(77, 45, 6, 0.35);
+}
+
+.tbq-ui-text {
+  color: #8f6424;
+}
+
+.tbq-title {
+  color: #93631d;
+  letter-spacing: 0.08em;
+}

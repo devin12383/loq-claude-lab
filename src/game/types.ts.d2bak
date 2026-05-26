@@ -1,0 +1,149 @@
+export type Direction = 'up' | 'down' | 'left' | 'right';
+
+export interface Position {
+  x: number;
+  y: number;
+}
+
+export interface Entity {
+  pos: Position;
+  width: number;
+  height: number;
+}
+
+export interface Player extends Entity {
+  direction: Direction;
+  health: number;
+  maxHealth: number;
+  attacking: boolean;
+  attackTimer: number;
+  invincible: boolean;
+  invincibleTimer: number;
+  rupees: number;
+  keys: number;
+  bombs: number;
+  hasSword: boolean;
+  hasBoomerang: boolean;
+  hasShield: boolean;
+  hasUpgradedShield: boolean;
+  hasCandle: boolean;
+  shieldDurability: number;
+  shieldMaxDurability: number;
+  moveTimer: number;
+  selectedItem: 'boomerang' | 'bomb' | 'candle';
+  knockback: { dx: number; dy: number; timer: number } | null;
+  swordBeamCooldown: number;
+  receivingItem?: boolean;    // BUG 8: sword receive animation active
+  receivingItemTimer?: number; // BUG 8: frames remaining in receive animation
+}
+
+export interface Boomerang extends Entity {
+  direction: Direction;
+  speed: number;
+  returning: boolean;
+  lifetime: number;
+  spinFrame: number;
+}
+
+export interface Bomb extends Entity {
+  timer: number; // frames until explosion
+  exploding: boolean;
+  explosionTimer: number; // frames of explosion animation
+}
+
+export interface Enemy extends Entity {
+  type: 'octorok' | 'moblin' | 'keese' | 'stalfos' | 'darknut' | 'wizzrobe' | 'lynel' | 'leever' | 'blade_trap' | 'wallmaster';
+  health: number;
+  direction: Direction;
+  moveTimer: number;
+  shootTimer: number;
+  stunTimer: number;
+  dead: boolean;
+  originX?: number; // blade trap origin
+  originY?: number;
+  bladeTrapState?: 'idle' | 'charging' | 'returning';
+}
+
+export interface Projectile extends Entity {
+  direction: Direction;
+  speed: number;
+  fromPlayer: boolean;
+  lifetime: number;
+  projectileType?: 'sword_beam' | 'candle_flame'; // distinguishes player projectile visuals
+}
+
+export interface Item extends Entity {
+  type: 'heart' | 'rupee' | 'red_rupee' | 'key' | 'sword' | 'triforce' | 'fairy' | 'bomb_pickup' | 'boomerang' | 'shield' | 'heart_container' | 'candle' | 'clock';
+  collected: boolean;
+  cost?: number; // for shop items — rupee cost
+  respawnTimer?: number; // frames until a collected fairy respawns (fairy-only)
+}
+
+export type TileType = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13;
+// 0=grass, 1=rock/wall, 2=water, 3=sand, 4=tree, 5=cave_entrance, 6=dungeon_floor, 7=dungeon_wall, 8=stairs, 9=locked_door, 10=bombable_wall, 11=gravestone, 12=fence, 13=path
+
+export interface NPC {
+  pos: Position;
+  width: number;
+  height: number;
+  type: 'old_man' | 'merchant' | 'fire';
+  message: string;
+  givesItem?: Item['type'];
+  given: boolean;
+  shopItems?: { type: Item['type']; cost: number; sold: boolean }[];
+}
+
+export interface Boss extends Entity {
+  type: 'aquamentus';
+  health: number;
+  maxHealth: number;
+  direction: Direction;
+  moveTimer: number;
+  attackTimer: number;
+  dead: boolean;
+  phase: number; // 0=idle, 1=charging, 2=firing
+  hurtTimer: number;
+}
+
+export interface Warp {
+  tileCol: number;
+  tileRow: number;
+  targetScreen: { x: number; y: number };
+  spawnX: number;
+  spawnY: number;
+}
+
+export interface Room {
+  tiles: TileType[][];
+  enemies: Enemy[];
+  items: Item[];
+  npcs: NPC[];
+  boss?: Boss;
+  exits: { [key in Direction]?: { screenX: number; screenY: number } };
+  warps?: Warp[];
+  explored?: boolean; // for minimap
+  roomType?: 'overworld' | 'cave' | 'dungeon'; // controls wall/floor visual palette
+}
+
+export interface GameState {
+  player: Player;
+  currentScreen: Position;
+  rooms: Map<string, Room>;
+  projectiles: Projectile[];
+  bombs: Bomb[];
+  boomerang: Boomerang | null;
+  gamePhase: 'title' | 'playing' | 'gameover' | 'win' | 'continue_screen';
+  screenTransition: { active: boolean; direction: Direction; progress: number; prevScreen: Position } | null;
+  warpEmerge: { active: boolean; startY: number; endY: number; progress: number } | null;
+  activeMessage: string | null;
+  messageTimer: number;
+  exploredRooms: Set<string>; // for minimap
+}
+
+export const TILE_SIZE = 16;
+export const SCREEN_COLS = 16;
+export const SCREEN_ROWS = 11;
+export const CANVAS_WIDTH = SCREEN_COLS * TILE_SIZE;
+export const CANVAS_HEIGHT = SCREEN_ROWS * TILE_SIZE + 48; // +48 for HUD
+export const HUD_HEIGHT = 48;
+export const SCALE = 3;

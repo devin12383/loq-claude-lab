@@ -1,0 +1,1479 @@
+import {
+  GameState, Player, Enemy, Projectile, Direction, Bomb, Boomerang, Boss,
+  TILE_SIZE, SCREEN_COLS, SCREEN_ROWS, TileType
+} from './types';
+import { buildWorldMap } from './maps';
+import { saveGame, loadSave, applySave } from './save';
+import {
+  playSwordSfx, playHitSfx, playEnemyDieSfx, playDamageSfx,
+  playItemSfx, playRupeeSfx, playHeartSfx, playKeySfx,
+  playTriforceSfx, playGameOverSfx, playScreenTransitionSfx,
+  playBombPlaceSfx, playBombExplodeSfx, playBoomerangSfx,
+  startMusic, stopMusic, MusicTrack
+} from './audio';
+
+const PLAYER_SPEED = 1.5;
+const ENEMY_SPEED = 0.7;       // FIX 9: -30% from original 1.0
+const PROJECTILE_SPEED = 3;
+const ENEMY_PROJ_SPEED = 1.8;  // FIX 9: -40% from original 3.0
+const ATTACK_DURATION = 12;
+const INVINCIBLE_DURATION = 180; // FIX 9: 3 seconds at 60fps (was 48 = ~0.8s)
+const KNOCKBACK_DISTANCE = 16;
+const KNOCKBACK_FRAMES = 8;
+const GRID_SNAP = 8; // NES Zelda 8px grid alignment
+const AUTO_SWING_RADIUS = 1.5 * 16; // FIX 9: auto-swing when enemy within 1.5 tiles
+const AUTO_FACE_RADIUS = 2 * 16;    // FIX 7: auto-face when enemy within 2 tiles
+
+// FIX 9: Damage reduced by 50% for kid-friendly difficulty
+const ENEMY_DAMAGE: Record<string, number> = {
+  octorok: 1,    // half heart (was 1, rounded down from 0.5)
+  moblin: 1,     // half heart
+  keese: 1,      // half heart
+  stalfos: 1,    // half heart
+  leever: 1,     // half heart
+  darknut: 1,    // half heart (was 2, halved)
+  wizzrobe: 1,   // half heart (was 2, halved)
+  lynel: 1,      // half heart (was 2, halved)
+  blade_trap: 1, // half heart (was 2, halved)
+  wallmaster: 1, // half heart
+};
+const warpLockByState = new WeakMap<GameState, string | null>();
+
+export function createInitialState(): GameState {
+  const state: GameState = {
+    player: {
+      pos: { x: 7 * TILE_SIZE, y: 3 * TILE_SIZE },
+      width: 16, height: 16,
+      direction: 'down',
+      health: 8, maxHealth: 8, // FIX 9: 8 starting heart containers
+      attacking: false, attackTimer: 0,
+      invincible: false, invincibleTimer: 0,
+      rupees: 20, keys: 0, bombs: 5, // FIX 9: generous starting resources
+      hasSword: false,
+      hasBoomerang: true,
+      hasShield: true,
+      hasUpgradedShield: false,
+      hasCandle: false,
+      shieldDurability: 99, // FIX 6: shield is passive and effectively unbreakable
+      shieldMaxDurability: 99,
+      moveTimer: 0,
+      selectedItem: 'boomerang',
+      knockback: null,
+      swordBeamCooldown: 0,
+    },
+    currentScreen: { x: 0, y: 0 },
+    rooms: buildWorldMap(),
+    projectiles: [],
+    bombs: [],
+    boomerang: null,
+    gamePhase: 'title',
+    screenTransition: null,
+    warpEmerge: null,
+    activeMessage: null,
+    messageTimer: 0,
+    exploredRooms: new Set(['0,0']),
+  };
+
+  // Load saved progress if exists
+  const save = loadSave();
+  if (save) {
+    applySave(state, save);
+  }
+
+  warpLockByState.set(state, null);
+  return state;
+}
+
+// Auto-save periodically during gameplay
+let saveTimer = 0;
+
+export function updateGame(state: GameState, keys: Set<string>): void {
+  if (state.gamePhase !== 'playing') return;
+
+  // Handle screen transition animation
+  if (state.screenTransition && state.screenTransition.active) {
+    state.screenTransition.progress += 4;
+    const totalPixels = state.screenTransition.direction === 'left' || state.screenTransition.direction === 'right'
+      ? SCREEN_COLS * TILE_SIZE
+      : SCREEN_ROWS * TILE_SIZE;
+    if (state.screenTransition.progress >= totalPixels) {
+      state.screenTransition = null;
+    }
+    return;
+  }
+
+  // Handle warp emerge animation (player walks out of cave entrance)
+  if (state.warpEmerge && state.warpEmerge.active) {
+    state.warpEmerge.progress += 1;
+    const t = state.warpEmerge.progress;
+    const total = state.warpEmerge.endY - state.warpEmerge.startY;
+    if (t >= total) {
+      state.player.pos.y = state.warpEmerge.endY;
+      state.player.direction = 'down';
+      state.warpEmerge = null;
+    } else {
+      state.player.pos.y = state.warpEmerge.startY + t;
+      state.player.direction = 'down';
+    }
+    return;
+  }
+
+  const room = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+  if (!room) return;
+
+  // Track explored rooms
+  const screenKey = `${state.currentScreen.x},${state.currentScreen.y}`;
+  state.exploredRooms.add(screenKey);
+
+  // Update music based on screen
+  const isDungeon = state.currentScreen.y <= -2;
+  const isCave = state.currentScreen.y === -1 || state.currentScreen.x < -1;
+  const hasBoss = room.boss && !room.boss.dead;
+  const track: MusicTrack = hasBoss ? 'boss' : (isDungeon || isCave) ? 'dungeon' : 'overworld';
+  startMusic(track);
+
+  // Message timer
+  if (state.messageTimer > 0) {
+    state.messageTimer--;
+    if (state.messageTimer <= 0) state.activeMessage = null;
+  }
+
+  // Auto-save every ~10 seconds
+  saveTimer++;
+  if (saveTimer >= 600) {
+    saveTimer = 0;
+    saveGame(state);
+  }
+
+  updatePlayer(state, keys, room);
+  updateEnemies(state, room);
+  updateBoss(state, room);
+  updateProjectiles(state, room);
+  updateBombs(state, room);
+  updateBoomerang(state, room);
+  updateFairyRespawns(state);
+  checkItemPickup(state, room);
+  checkNPCInteraction(state, room);
+  checkWarpTiles(state, room);
+  checkScreenTransition(state, room);
+}
+
+function updatePlayer(state: GameState, keys: Set<string>, room: { tiles: TileType[][] }) {
+  const p = state.player;
+
+  // BUG 8: Sword receive animation — freeze all movement/combat for 1.5s
+  if (p.receivingItem) {
+    if (p.receivingItemTimer !== undefined && p.receivingItemTimer > 0) {
+      p.receivingItemTimer--;
+    }
+    if (!p.receivingItemTimer || p.receivingItemTimer <= 0) {
+      p.receivingItem = false;
+      p.receivingItemTimer = 0;
+      state.activeMessage = "IT'S DANGEROUS TO GO ALONE! TAKE THIS.";
+      state.messageTimer = 240;
+    }
+    return; // freeze all input/movement/combat during animation
+  }
+
+  // FIX 3: Gravestone push-out — resolve overlap with tile 11 by pushing to the nearest edge.
+  // For each overlapping gravestone tile, compute the minimum displacement on all four axes and
+  // apply the smallest one, matching the same push-out contract that wall tiles use.
+  {
+    const margin = 2;
+    const playerLeft   = p.pos.x + margin;
+    const playerRight  = p.pos.x + p.width - margin;
+    const playerTop    = p.pos.y + margin;
+    const playerBottom = p.pos.y + p.height - margin;
+    const colLeft   = Math.floor(playerLeft  / TILE_SIZE);
+    const colRight  = Math.floor((playerRight  - 1) / TILE_SIZE);
+    const rowTop    = Math.floor(playerTop   / TILE_SIZE);
+    const rowBottom = Math.floor((playerBottom - 1) / TILE_SIZE);
+
+    for (let r = rowTop; r <= rowBottom; r++) {
+      for (let c = colLeft; c <= colRight; c++) {
+        if (r < 0 || r >= SCREEN_ROWS || c < 0 || c >= SCREEN_COLS) continue;
+        if (room.tiles[r][c] !== 11) continue;
+
+        // Tile world bounds
+        const tileLeft   = c * TILE_SIZE;
+        const tileRight  = (c + 1) * TILE_SIZE;
+        const tileTop    = r * TILE_SIZE;
+        const tileBottom = (r + 1) * TILE_SIZE;
+
+        // Overlap on each axis — positive means the player edge penetrates this side of the tile
+        const overlapPushLeft  = playerRight - tileLeft;   // push player to the left  of tile
+        const overlapPushRight = tileRight  - playerLeft;  // push player to the right of tile
+        const overlapPushUp    = playerBottom - tileTop;   // push player above the tile
+        const overlapPushDown  = tileBottom  - playerTop;  // push player below the tile
+
+        // Choose the axis with the smallest penetration depth
+        const minPush = Math.min(overlapPushLeft, overlapPushRight, overlapPushUp, overlapPushDown);
+        if (minPush <= 0) continue;
+
+        if (minPush === overlapPushLeft) {
+          p.pos.x = tileLeft - p.width + margin;   // snap right edge to tile left edge
+        } else if (minPush === overlapPushRight) {
+          p.pos.x = tileRight - margin;             // snap left edge to tile right edge
+        } else if (minPush === overlapPushUp) {
+          p.pos.y = tileTop - p.height + margin;    // snap bottom edge to tile top edge
+        } else {
+          p.pos.y = tileBottom - margin;            // snap top edge to tile bottom edge
+        }
+      }
+    }
+  }
+
+  // Handle knockback (NES Zelda: player pushed back on damage)
+  if (p.knockback) {
+    p.knockback.timer--;
+    if (p.knockback.timer <= 0) {
+      p.knockback = null;
+    } else {
+      const kbSpeed = KNOCKBACK_DISTANCE / KNOCKBACK_FRAMES;
+      const newX = p.pos.x + p.knockback.dx * kbSpeed;
+      const newY = p.pos.y + p.knockback.dy * kbSpeed;
+      if (!collidesWithTiles(newX, newY, p.width, p.height, room.tiles)) {
+        p.pos.x = newX;
+        p.pos.y = newY;
+      }
+      return; // can't act during knockback
+    }
+  }
+
+  // Sword beam cooldown
+  if (p.swordBeamCooldown > 0) p.swordBeamCooldown--;
+
+  // Attack
+  if (p.attacking) {
+    p.attackTimer--;
+    if (p.attackTimer <= 0) p.attacking = false;
+  }
+
+  // FIX 7 helper: find nearest enemy in the current room within given radius
+  const getNearestEnemy = (radius: number) => {
+    const room = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+    if (!room) return null;
+    let best: { e: typeof room.enemies[0], dist: number } | null = null;
+    const px = p.pos.x + 8, py = p.pos.y + 8;
+    for (const e of room.enemies) {
+      if (e.dead) continue;
+      const ex = e.pos.x + e.width / 2, ey = e.pos.y + e.height / 2;
+      const dist = Math.sqrt((px - ex) ** 2 + (py - ey) ** 2);
+      if (dist <= radius && (!best || dist < best.dist)) best = { e, dist };
+    }
+    return best?.e ?? null;
+  };
+
+  // FIX 7: Auto-face nearest enemy within 2 tiles when spacebar is pressed
+  // FIX 8: Spacebar = sword always
+  if ((keys.has('space') || keys.has(' ')) && !p.attacking && p.hasSword) {
+    // Auto-face nearest enemy before swinging
+    const nearest = getNearestEnemy(AUTO_FACE_RADIUS);
+    if (nearest) {
+      const dx = (nearest.pos.x + nearest.width / 2) - (p.pos.x + 8);
+      const dy = (nearest.pos.y + nearest.height / 2) - (p.pos.y + 8);
+      if (Math.abs(dx) > Math.abs(dy)) p.direction = dx > 0 ? 'right' : 'left';
+      else p.direction = dy > 0 ? 'down' : 'up';
+    }
+    p.attacking = true;
+    p.attackTimer = ATTACK_DURATION;
+    playSwordSfx();
+    checkSwordHit(state);
+    checkBushCut(state);
+    // NES Zelda: Sword beam at full health
+    // BUG 4: Speed must be 6 (was PROJECTILE_SPEED+1 = 4)
+    if (p.health >= p.maxHealth && p.swordBeamCooldown <= 0) {
+      state.projectiles.push({
+        pos: { x: p.pos.x, y: p.pos.y },
+        width: 8, height: 8,
+        direction: p.direction,
+        speed: 6,
+        fromPlayer: true,
+        lifetime: 80,
+        projectileType: 'sword_beam',
+      });
+      p.swordBeamCooldown = 30;
+    }
+  }
+
+  // FIX 9: Auto-swing sword when enemy within 1.5 tiles (no key needed)
+  if (!p.attacking && p.hasSword) {
+    const veryClose = getNearestEnemy(AUTO_SWING_RADIUS);
+    if (veryClose) {
+      const dx = (veryClose.pos.x + veryClose.width / 2) - (p.pos.x + 8);
+      const dy = (veryClose.pos.y + veryClose.height / 2) - (p.pos.y + 8);
+      if (Math.abs(dx) > Math.abs(dy)) p.direction = dx > 0 ? 'right' : 'left';
+      else p.direction = dy > 0 ? 'down' : 'up';
+      p.attacking = true;
+      p.attackTimer = ATTACK_DURATION;
+      playSwordSfx();
+      checkSwordHit(state);
+    }
+  }
+
+  // FIX 8: Left Shift = boomerang always (no item swap needed)
+  if (keys.has('shift') || keys.has('leftshift')) {
+    if (p.hasBoomerang && !state.boomerang) {
+      state.boomerang = {
+        pos: { x: p.pos.x, y: p.pos.y },
+        width: 8, height: 8,
+        direction: p.direction,
+        speed: 4,
+        returning: false,
+        lifetime: 40,
+        spinFrame: 0,
+      };
+      playBoomerangSfx();
+    }
+    keys.delete('shift');
+    keys.delete('leftshift');
+  }
+
+  // FIX 8: Left Ctrl = bombs always
+  if (keys.has('control') || keys.has('ctrl')) {
+    if (p.bombs > 0 && state.bombs.length === 0) {
+      p.bombs--;
+      state.bombs.push({
+        pos: { x: p.pos.x, y: p.pos.y },
+        width: 16, height: 16,
+        timer: 120,
+        exploding: false,
+        explosionTimer: 0,
+      });
+      playBombPlaceSfx();
+    }
+    keys.delete('control');
+    keys.delete('ctrl');
+  }
+
+  // FIX 8: B = candle fire (keep legacy B key for candle)
+  if (keys.has('b')) {
+    if (p.hasCandle) {
+      state.projectiles.push({
+        pos: { x: p.pos.x, y: p.pos.y },
+        width: 8, height: 8,
+        direction: p.direction,
+        speed: PROJECTILE_SPEED,
+        fromPlayer: true,
+        lifetime: 60,
+        projectileType: 'candle_flame',
+      });
+      playBombPlaceSfx();
+    }
+    keys.delete('b');
+  }
+
+  // FIX 8: No tab/item swapping — items are on fixed keys
+  // (Tab key removed; boomerang=Shift, bombs=Ctrl, candle=B)
+
+  // Invincibility
+  if (p.invincible) {
+    p.invincibleTimer--;
+    if (p.invincibleTimer <= 0) p.invincible = false;
+  }
+
+  // Movement — NES Zelda grid-aligned (8px snap on perpendicular axis)
+  if (!p.attacking) {
+    let dx = 0, dy = 0;
+    if (keys.has('arrowup') || keys.has('w')) { dy = -PLAYER_SPEED; p.direction = 'up'; }
+    else if (keys.has('arrowdown') || keys.has('s')) { dy = PLAYER_SPEED; p.direction = 'down'; }
+    else if (keys.has('arrowleft') || keys.has('a')) { dx = -PLAYER_SPEED; p.direction = 'left'; }
+    else if (keys.has('arrowright') || keys.has('d')) { dx = PLAYER_SPEED; p.direction = 'right'; }
+
+    if (dx !== 0 || dy !== 0) {
+      // NES grid snap: align perpendicular axis to 8px grid
+      if (dx !== 0) {
+        const snapY = Math.round(p.pos.y / GRID_SNAP) * GRID_SNAP;
+        const snapDiff = snapY - p.pos.y;
+        if (Math.abs(snapDiff) > 0.5) {
+          p.pos.y += Math.sign(snapDiff) * Math.min(Math.abs(snapDiff), PLAYER_SPEED);
+        }
+      } else if (dy !== 0) {
+        const snapX = Math.round(p.pos.x / GRID_SNAP) * GRID_SNAP;
+        const snapDiff = snapX - p.pos.x;
+        if (Math.abs(snapDiff) > 0.5) {
+          p.pos.x += Math.sign(snapDiff) * Math.min(Math.abs(snapDiff), PLAYER_SPEED);
+        }
+      }
+
+      const newX = p.pos.x + dx;
+      const newY = p.pos.y + dy;
+      let moved = false;
+      if (!collidesWithTiles(newX, newY, p.width, p.height, room.tiles)) {
+        p.pos.x = newX;
+        p.pos.y = newY;
+        moved = true;
+      } else {
+        tryPushRock(p, dx, dy, room.tiles);
+        if (dx !== 0) {
+          if (!collidesWithTiles(newX, p.pos.y, p.width, p.height, room.tiles)) {
+            p.pos.x = newX;
+            moved = true;
+          }
+        } else if (dy !== 0) {
+          if (!collidesWithTiles(p.pos.x, newY, p.width, p.height, room.tiles)) {
+            p.pos.y = newY;
+            moved = true;
+          }
+        }
+      }
+      if (moved) p.moveTimer++;
+    }
+  }
+}
+
+function checkBushCut(state: GameState) {
+  const p = state.player;
+  const room = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+  if (!room) return;
+
+  // Get tile in front of player
+  let cx = p.pos.x + p.width / 2;
+  let cy = p.pos.y + p.height / 2;
+  switch (p.direction) {
+    case 'up': cy -= TILE_SIZE; break;
+    case 'down': cy += TILE_SIZE; break;
+    case 'left': cx -= TILE_SIZE; break;
+    case 'right': cx += TILE_SIZE; break;
+  }
+
+  const col = Math.floor(cx / TILE_SIZE);
+  const row = Math.floor(cy / TILE_SIZE);
+
+  if (row >= 0 && row < SCREEN_ROWS && col >= 0 && col < SCREEN_COLS) {
+    if (room.tiles[row][col] === 4) { // tree/bush
+      room.tiles[row][col] = 0; // turn to grass
+      playHitSfx();
+      // Sometimes drop items from bushes
+      if (Math.random() < 0.3) {
+        room.items.push({
+          type: Math.random() < 0.5 ? 'rupee' : 'heart',
+          pos: { x: col * TILE_SIZE, y: row * TILE_SIZE },
+          width: 16, height: 16, collected: false,
+        });
+      }
+    }
+  }
+}
+
+function tryPushRock(p: Player, dx: number, dy: number, tiles: TileType[][]) {
+  // Determine which tile the player is pushing against
+  let cx = p.pos.x + p.width / 2;
+  let cy = p.pos.y + p.height / 2;
+
+  if (dx > 0) cx += p.width / 2 + 2;
+  else if (dx < 0) cx -= p.width / 2 + 2;
+  if (dy > 0) cy += p.height / 2 + 2;
+  else if (dy < 0) cy -= p.height / 2 + 2;
+
+  const rockCol = Math.floor(cx / TILE_SIZE);
+  const rockRow = Math.floor(cy / TILE_SIZE);
+
+  if (rockRow < 0 || rockRow >= SCREEN_ROWS || rockCol < 0 || rockCol >= SCREEN_COLS) return;
+  if (tiles[rockRow][rockCol] !== 1) return; // only push rocks (type 1)
+
+  // Check if the tile behind the rock is free
+  const dirCol = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const dirRow = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const destCol = rockCol + dirCol;
+  const destRow = rockRow + dirRow;
+
+  if (destRow < 0 || destRow >= SCREEN_ROWS || destCol < 0 || destCol >= SCREEN_COLS) return;
+
+  const destTile = tiles[destRow][destCol];
+  // Can only push rock onto grass (0), sand (3), or dungeon floor (6)
+  if (destTile === 0 || destTile === 3 || destTile === 6) {
+    tiles[destRow][destCol] = 1; // rock moves there
+    tiles[rockRow][rockCol] = 0; // old spot becomes grass
+    playHitSfx();
+  }
+}
+
+function checkSwordHit(state: GameState) {
+  const p = state.player;
+  const room = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+  if (!room) return;
+
+  let sx = p.pos.x, sy = p.pos.y;
+  switch (p.direction) {
+    case 'up': sy -= 16; break;
+    case 'down': sy += 16; break;
+    case 'left': sx -= 16; break;
+    case 'right': sx += 16; break;
+  }
+
+  for (const e of room.enemies) {
+    if (e.dead) continue;
+    if (rectsOverlap(sx, sy, 16, 16, e.pos.x, e.pos.y, e.width, e.height)) {
+      // NES Zelda: Darknuts are invulnerable from the front (shielded)
+      if (e.type === 'darknut') {
+        const opposites: Record<Direction, Direction> = { up: 'down', down: 'up', left: 'right', right: 'left' };
+        if (p.direction === opposites[e.direction]) {
+          // Hitting darknut's front — deflected!
+          playHitSfx();
+          continue;
+        }
+      }
+
+      e.health--;
+      e.stunTimer = 15;
+      playHitSfx();
+      if (e.health <= 0) {
+        e.dead = true;
+        playEnemyDieSfx();
+        // BUG 7: Updated drop table — blue rupee, red rupee, heart, fairy, bombs, clock
+        // No keys or maps in overworld drops
+        if (Math.random() < 0.5) {
+          const roll = Math.random();
+          let dropType: import('./types').Item['type'];
+          if (roll < 0.35) dropType = 'rupee';
+          else if (roll < 0.60) dropType = 'heart';
+          else if (roll < 0.75) dropType = 'bomb_pickup';
+          else if (roll < 0.90) dropType = 'red_rupee';
+          else if (roll < 0.95) dropType = 'fairy';
+          else dropType = 'clock';
+          room.items.push({
+            type: dropType,
+            pos: { x: e.pos.x, y: e.pos.y },
+            width: 16, height: 16, collected: false,
+          });
+        }
+      }
+      // Knockback enemy
+      const kb = 8;
+      switch (p.direction) {
+        case 'up': e.pos.y -= kb; break;
+        case 'down': e.pos.y += kb; break;
+        case 'left': e.pos.x -= kb; break;
+        case 'right': e.pos.x += kb; break;
+      }
+    }
+  }
+
+  // Boss hit detection
+  if (room.boss && !room.boss.dead) {
+    const b = room.boss;
+    if (rectsOverlap(sx, sy, 16, 16, b.pos.x, b.pos.y, b.width, b.height)) {
+      b.health--;
+      b.hurtTimer = 15;
+      playHitSfx();
+      if (b.health <= 0) {
+        b.dead = true;
+        playEnemyDieSfx();
+        // Drop triforce
+        room.items.push({
+          type: 'triforce',
+          pos: { x: b.pos.x + b.width / 2 - 8, y: b.pos.y + b.height / 2 - 8 },
+          width: 16, height: 16, collected: false,
+        });
+        state.activeMessage = 'THE BEAST IS SLAIN! CLAIM THE TRIFORCE!';
+        state.messageTimer = 180;
+      }
+    }
+  }
+}
+
+function updateEnemies(state: GameState, room: { tiles: TileType[][], enemies: Enemy[] }) {
+  for (const e of room.enemies) {
+    if (e.dead) continue;
+
+    if (e.stunTimer > 0) { e.stunTimer--; continue; }
+
+    e.moveTimer++;
+
+    // AI movement
+    if (e.type === 'keese') {
+      // Keese: erratic flutter — pauses, then darts in random directions
+      // Only move ~40% of frames, and direction is semi-random
+      if (Math.random() < 0.4) {
+        const towardPlayer = Math.random() < 0.3; // only sometimes chase
+        let mx: number, my: number;
+        if (towardPlayer) {
+          const dx = state.player.pos.x - e.pos.x;
+          const dy = state.player.pos.y - e.pos.y;
+          mx = Math.sign(dx) * ENEMY_SPEED * 0.7;
+          my = Math.sign(dy) * ENEMY_SPEED * 0.7;
+        } else {
+          mx = (Math.random() - 0.5) * ENEMY_SPEED * 2;
+          my = (Math.random() - 0.5) * ENEMY_SPEED * 2;
+        }
+        const newX = e.pos.x + mx;
+        const newY = e.pos.y + my;
+        if (!collidesWithTiles(newX, newY, e.width, e.height, room.tiles)) {
+          e.pos.x = newX;
+          e.pos.y = newY;
+        }
+      }
+    } else if (e.type === 'leever') {
+      // Leever: circles around, pops up from sand
+      const angle = e.moveTimer * 0.03;
+      const cx = e.pos.x + Math.cos(angle) * ENEMY_SPEED * 1.5;
+      const cy = e.pos.y + Math.sin(angle) * ENEMY_SPEED * 1.5;
+      if (!collidesWithTiles(cx, cy, e.width, e.height, room.tiles)) {
+        e.pos.x = cx;
+        e.pos.y = cy;
+      }
+    } else if (e.type === 'lynel') {
+      // Lynel: aggressive, fast, charges at player and shoots swords
+      if (e.moveTimer % 40 === 0) {
+        const dx = state.player.pos.x - e.pos.x;
+        const dy = state.player.pos.y - e.pos.y;
+        e.direction = Math.abs(dx) > Math.abs(dy)
+          ? (dx > 0 ? 'right' : 'left')
+          : (dy > 0 ? 'down' : 'up');
+      }
+      const spd = ENEMY_SPEED + 1;
+      if (e.moveTimer % 2 === 0) {
+        let nx = e.pos.x, ny = e.pos.y;
+        switch (e.direction) {
+          case 'up': ny -= spd; break;
+          case 'down': ny += spd; break;
+          case 'left': nx -= spd; break;
+          case 'right': nx += spd; break;
+        }
+        if (!collidesWithTiles(nx, ny, e.width, e.height, room.tiles)) {
+          e.pos.x = nx; e.pos.y = ny;
+        }
+      }
+      // Shoot sword beams — FIX 9: use ENEMY_PROJ_SPEED (-40%)
+      if (e.moveTimer % 70 === 0) {
+        state.projectiles.push({
+          pos: { x: e.pos.x, y: e.pos.y },
+          width: 8, height: 8,
+          direction: e.direction,
+          speed: ENEMY_PROJ_SPEED,
+          fromPlayer: false,
+          lifetime: 100,
+        });
+      }
+    } else if (e.type === 'wizzrobe') {
+      // Wizzrobe: teleports periodically and shoots
+      if (e.moveTimer % 120 === 0) {
+        // Teleport to random floor tile
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const tx = (Math.floor(Math.random() * (SCREEN_COLS - 4)) + 2) * TILE_SIZE;
+          const ty = (Math.floor(Math.random() * (SCREEN_ROWS - 4)) + 2) * TILE_SIZE;
+          if (!collidesWithTiles(tx, ty, e.width, e.height, room.tiles)) {
+            e.pos.x = tx;
+            e.pos.y = ty;
+            break;
+          }
+        }
+      }
+      // Shoot at player
+      if (e.moveTimer % 60 === 30) {
+        const dx = state.player.pos.x - e.pos.x;
+        const dy = state.player.pos.y - e.pos.y;
+        const dir: Direction = Math.abs(dx) > Math.abs(dy)
+          ? (dx > 0 ? 'right' : 'left')
+          : (dy > 0 ? 'down' : 'up');
+        state.projectiles.push({
+          pos: { x: e.pos.x, y: e.pos.y },
+          width: 8, height: 8,
+          direction: dir,
+          speed: ENEMY_PROJ_SPEED, // FIX 9: -40%
+          fromPlayer: false,
+          lifetime: 120,
+        });
+      }
+    } else if (e.type === 'blade_trap') {
+      // Blade Trap: sits still until player crosses its line, then charges fast
+      if (e.originX === undefined) { e.originX = e.pos.x; e.originY = e.pos.y; e.bladeTrapState = 'idle'; }
+      const px = state.player.pos.x, py = state.player.pos.y;
+      const CHARGE_SPEED = 4;
+      const RETURN_SPEED = 1.5;
+      
+      const DETECTION_RANGE = 3 * TILE_SIZE; // 3 tiles
+      if (e.bladeTrapState === 'idle') {
+        // Check if player is aligned horizontally or vertically AND within 3 tiles
+        if (Math.abs(py - e.pos.y) < 8 && Math.abs(px - e.pos.x) <= DETECTION_RANGE) {
+          e.direction = px > e.pos.x ? 'right' : 'left';
+          e.bladeTrapState = 'charging';
+        } else if (Math.abs(px - e.pos.x) < 8 && Math.abs(py - e.pos.y) <= DETECTION_RANGE) {
+          e.direction = py > e.pos.y ? 'down' : 'up';
+          e.bladeTrapState = 'charging';
+        }
+      } else if (e.bladeTrapState === 'charging') {
+        let nx = e.pos.x, ny = e.pos.y;
+        switch (e.direction) {
+          case 'up': ny -= CHARGE_SPEED; break;
+          case 'down': ny += CHARGE_SPEED; break;
+          case 'left': nx -= CHARGE_SPEED; break;
+          case 'right': nx += CHARGE_SPEED; break;
+        }
+        if (collidesWithTiles(nx, ny, e.width, e.height, room.tiles) ||
+            nx < 0 || nx > (SCREEN_COLS - 1) * TILE_SIZE || ny < 0 || ny > (SCREEN_ROWS - 1) * TILE_SIZE) {
+          e.bladeTrapState = 'returning';
+        } else {
+          e.pos.x = nx; e.pos.y = ny;
+        }
+      } else if (e.bladeTrapState === 'returning') {
+        const dx = e.originX! - e.pos.x;
+        const dy = e.originY! - e.pos.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist < 2) {
+          e.pos.x = e.originX!; e.pos.y = e.originY!;
+          e.bladeTrapState = 'idle';
+        } else {
+          e.pos.x += (dx / dist) * RETURN_SPEED;
+          e.pos.y += (dy / dist) * RETURN_SPEED;
+        }
+      }
+    } else if (e.type === 'wallmaster') {
+      // Wallmaster: appears from edges, grabs toward player
+      if (e.moveTimer % 180 < 60) {
+        // Lurk near wall
+        if (e.moveTimer % 180 === 0) {
+          // Teleport to a wall edge near player
+          const side = Math.floor(Math.random() * 4);
+          switch (side) {
+            case 0: e.pos.x = TILE_SIZE * 2; e.pos.y = state.player.pos.y; break;
+            case 1: e.pos.x = (SCREEN_COLS - 3) * TILE_SIZE; e.pos.y = state.player.pos.y; break;
+            case 2: e.pos.y = TILE_SIZE * 2; e.pos.x = state.player.pos.x; break;
+            case 3: e.pos.y = (SCREEN_ROWS - 3) * TILE_SIZE; e.pos.x = state.player.pos.x; break;
+          }
+        }
+      } else {
+        // Charge toward player
+        const dx = state.player.pos.x - e.pos.x;
+        const dy = state.player.pos.y - e.pos.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist > 2) {
+          const spd = ENEMY_SPEED + 1;
+          e.pos.x += (dx / dist) * spd;
+          e.pos.y += (dy / dist) * spd;
+        }
+      }
+    } else {
+      // Walk in direction, change periodically
+      if (e.moveTimer % 60 === 0) {
+        const dirs: Direction[] = ['up', 'down', 'left', 'right'];
+        e.direction = dirs[Math.floor(Math.random() * 4)];
+      }
+
+      const spd = e.type === 'darknut' ? ENEMY_SPEED + 0.5 : ENEMY_SPEED;
+      if (e.moveTimer % 2 === 0) {
+        let nx = e.pos.x, ny = e.pos.y;
+        switch (e.direction) {
+          case 'up': ny -= spd; break;
+          case 'down': ny += spd; break;
+          case 'left': nx -= spd; break;
+          case 'right': nx += spd; break;
+        }
+        if (!collidesWithTiles(nx, ny, e.width, e.height, room.tiles)) {
+          e.pos.x = nx;
+          e.pos.y = ny;
+        } else {
+          const dirs: Direction[] = ['up', 'down', 'left', 'right'];
+          e.direction = dirs[Math.floor(Math.random() * 4)];
+        }
+      }
+
+      // Shooting (octorok and moblin) — FIX 9: use ENEMY_PROJ_SPEED (-40%)
+      if ((e.type === 'octorok' || e.type === 'moblin') && e.moveTimer % 90 === 0) {
+        state.projectiles.push({
+          pos: { x: e.pos.x, y: e.pos.y },
+          width: 8, height: 8,
+          direction: e.direction,
+          speed: ENEMY_PROJ_SPEED,
+          fromPlayer: false,
+          lifetime: 120,
+        });
+      }
+    }
+
+    // Damage player on contact — NES variable damage per enemy type
+    if (!state.player.invincible && !state.player.attacking) {
+      if (rectsOverlap(e.pos.x, e.pos.y, e.width, e.height,
+        state.player.pos.x, state.player.pos.y, state.player.width, state.player.height)) {
+        const dmg = ENEMY_DAMAGE[e.type] || 1;
+        // Infer hit direction from enemy position relative to player
+        const edx = state.player.pos.x - e.pos.x;
+        const edy = state.player.pos.y - e.pos.y;
+        const hitDir: Direction = Math.abs(edx) > Math.abs(edy)
+          ? (edx > 0 ? 'left' : 'right')
+          : (edy > 0 ? 'up' : 'down');
+        damagePlayer(state, dmg, hitDir);
+      }
+    }
+
+    // Clamp to screen bounds
+    e.pos.x = Math.max(0, Math.min(e.pos.x, (SCREEN_COLS - 1) * TILE_SIZE));
+    e.pos.y = Math.max(0, Math.min(e.pos.y, (SCREEN_ROWS - 1) * TILE_SIZE));
+  }
+}
+
+function updateBoss(state: GameState, room: import('./types').Room) {
+  const boss = room.boss;
+  if (!boss || boss.dead) return;
+
+  boss.moveTimer++;
+
+  // Aquamentus AI: moves up and down slowly, periodically shoots 3-way fireball spread
+  const moveSpeed = 0.5;
+  if (boss.moveTimer % 120 < 60) {
+    const ny = boss.pos.y - moveSpeed;
+    if (ny >= TILE_SIZE * 2) boss.pos.y = ny;
+  } else {
+    const ny = boss.pos.y + moveSpeed;
+    if (ny <= (SCREEN_ROWS - 3) * TILE_SIZE) boss.pos.y = ny;
+  }
+
+  if (boss.hurtTimer > 0) boss.hurtTimer--;
+
+  // Attack: fire 3 fireballs in a spread pattern
+  boss.attackTimer++;
+  if (boss.attackTimer >= 90) {
+    boss.attackTimer = 0;
+    const bx = boss.pos.x;
+    const by = boss.pos.y + boss.height / 2;
+    state.projectiles.push(
+      { pos: { x: bx, y: by }, width: 8, height: 8, direction: 'left', speed: 2, fromPlayer: false, lifetime: 200 },
+    );
+    state.projectiles.push(
+      { pos: { x: bx, y: by - 8 }, width: 8, height: 8, direction: 'left', speed: 1.5, fromPlayer: false, lifetime: 200 },
+    );
+    state.projectiles.push(
+      { pos: { x: bx, y: by + 8 }, width: 8, height: 8, direction: 'left', speed: 1.5, fromPlayer: false, lifetime: 200 },
+    );
+  }
+
+  // Contact damage with player
+  if (!state.player.invincible) {
+    if (rectsOverlap(boss.pos.x, boss.pos.y, boss.width, boss.height,
+      state.player.pos.x, state.player.pos.y, state.player.width, state.player.height)) {
+      const edx = state.player.pos.x - boss.pos.x;
+      const edy = state.player.pos.y - boss.pos.y;
+      const hitDir: Direction = Math.abs(edx) > Math.abs(edy)
+        ? (edx > 0 ? 'left' : 'right')
+        : (edy > 0 ? 'up' : 'down');
+      damagePlayer(state, 2, hitDir); // Boss deals 2 damage
+    }
+  }
+}
+
+function updateProjectiles(state: GameState, room: { tiles: TileType[][] }) {
+  state.projectiles = state.projectiles.filter(p => {
+    p.lifetime--;
+    if (p.lifetime <= 0) return false;
+
+    switch (p.direction) {
+      case 'up': p.pos.y -= p.speed; break;
+      case 'down': p.pos.y += p.speed; break;
+      case 'left': p.pos.x -= p.speed; break;
+      case 'right': p.pos.x += p.speed; break;
+    }
+
+    // Out of bounds
+    if (p.pos.x < 0 || p.pos.x > SCREEN_COLS * TILE_SIZE ||
+        p.pos.y < 0 || p.pos.y > SCREEN_ROWS * TILE_SIZE) return false;
+
+    // Tile collision
+    if (collidesWithTiles(p.pos.x, p.pos.y, p.width, p.height, room.tiles)) return false;
+
+    // Hit player
+    if (!p.fromPlayer && !state.player.invincible) {
+      if (rectsOverlap(p.pos.x, p.pos.y, p.width, p.height,
+        state.player.pos.x, state.player.pos.y, state.player.width, state.player.height)) {
+        // FIX 6: Shield passively blocks frontal projectiles — no durability cost, always on
+        if (state.player.hasShield && isProjectileFrontal(p.direction, state.player.direction)) {
+          playHitSfx();
+          return false; // deflected — shield never breaks
+        }
+        damagePlayer(state, 1, p.direction);
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
+function updateBombs(state: GameState, room: import('./types').Room) {
+  state.bombs = state.bombs.filter(bomb => {
+    if (bomb.exploding) {
+      bomb.explosionTimer--;
+      return bomb.explosionTimer > 0;
+    }
+
+    bomb.timer--;
+    if (bomb.timer <= 0) {
+      bomb.exploding = true;
+      bomb.explosionTimer = 30;
+      playBombExplodeSfx();
+
+      const cx = bomb.pos.x + bomb.width / 2;
+      const cy = bomb.pos.y + bomb.height / 2;
+      const blastRadius = 24;
+
+      // Damage enemies in blast radius
+      for (const e of room.enemies) {
+        if (e.dead) continue;
+        const ex = e.pos.x + e.width / 2;
+        const ey = e.pos.y + e.height / 2;
+        const dist = Math.sqrt((cx - ex) ** 2 + (cy - ey) ** 2);
+        if (dist < blastRadius) {
+          e.health -= 2;
+          e.stunTimer = 30;
+          if (e.health <= 0) {
+            e.dead = true;
+            playEnemyDieSfx();
+            // BUG 7: Same updated drop table for bomb kills
+            if (Math.random() < 0.5) {
+              const rollB = Math.random();
+              let dropB: import('./types').Item['type'];
+              if (rollB < 0.35) dropB = 'rupee';
+              else if (rollB < 0.60) dropB = 'heart';
+              else if (rollB < 0.75) dropB = 'bomb_pickup';
+              else if (rollB < 0.90) dropB = 'red_rupee';
+              else if (rollB < 0.95) dropB = 'fairy';
+              else dropB = 'clock';
+              room.items.push({
+                type: dropB,
+                pos: { x: e.pos.x, y: e.pos.y },
+                width: 16, height: 16, collected: false,
+              });
+            }
+          }
+        }
+      }
+
+      // Damage boss with bombs
+      if (room.boss && !room.boss.dead) {
+        const bx = room.boss.pos.x + room.boss.width / 2;
+        const by = room.boss.pos.y + room.boss.height / 2;
+        if (Math.sqrt((cx - bx) ** 2 + (cy - by) ** 2) < blastRadius + 8) {
+          room.boss.health -= 2;
+          room.boss.hurtTimer = 15;
+          playHitSfx();
+          if (room.boss.health <= 0) {
+            room.boss.dead = true;
+            playEnemyDieSfx();
+            startMusic('dungeon');
+            room.items.push({
+              type: 'triforce',
+              pos: { x: room.boss.pos.x + room.boss.width / 2 - 8, y: room.boss.pos.y + room.boss.height / 2 - 8 },
+              width: 16, height: 16, collected: false,
+            });
+            state.activeMessage = 'THE BEAST IS SLAIN! CLAIM THE TRIFORCE!';
+            state.messageTimer = 180;
+          }
+        }
+      }
+
+      // Damage player if too close
+      const px = state.player.pos.x + state.player.width / 2;
+      const py = state.player.pos.y + state.player.height / 2;
+      if (Math.sqrt((cx - px) ** 2 + (cy - py) ** 2) < blastRadius && !state.player.invincible) {
+        damagePlayer(state, 1);
+      }
+
+      // Destroy bombable walls in blast radius
+      for (let r = 0; r < SCREEN_ROWS; r++) {
+        for (let c = 0; c < SCREEN_COLS; c++) {
+          if (room.tiles[r][c] === 10) {
+            const tx = c * TILE_SIZE + TILE_SIZE / 2;
+            const ty = r * TILE_SIZE + TILE_SIZE / 2;
+            if (Math.sqrt((cx - tx) ** 2 + (cy - ty) ** 2) < blastRadius + 8) {
+              const isDungeon = r > 0 && (room.tiles[r-1]?.[c] === 7 || room.tiles[r+1]?.[c] === 7);
+              room.tiles[r][c] = isDungeon ? 6 : 0;
+              playHitSfx();
+            }
+          }
+        }
+      }
+    }
+    return true;
+  });
+}
+
+function updateBoomerang(state: GameState, room: { tiles: TileType[][], enemies: Enemy[], items: import('./types').Item[] }) {
+  const b = state.boomerang;
+  if (!b) return;
+
+  b.spinFrame++;
+  b.lifetime--;
+
+  if (!b.returning) {
+    // Flying outward
+    switch (b.direction) {
+      case 'up': b.pos.y -= b.speed; break;
+      case 'down': b.pos.y += b.speed; break;
+      case 'left': b.pos.x -= b.speed; break;
+      case 'right': b.pos.x += b.speed; break;
+    }
+
+    // Check if should return (lifetime expired or hit wall)
+    if (b.lifetime <= 0 || collidesWithTiles(b.pos.x, b.pos.y, b.width, b.height, room.tiles) ||
+        b.pos.x < -8 || b.pos.x > SCREEN_COLS * TILE_SIZE + 8 ||
+        b.pos.y < -8 || b.pos.y > SCREEN_ROWS * TILE_SIZE + 8) {
+      b.returning = true;
+    }
+  } else {
+    // Returning to player
+    const dx = state.player.pos.x + 4 - b.pos.x;
+    const dy = state.player.pos.y + 4 - b.pos.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < 8) {
+      // Caught!
+      state.boomerang = null;
+      return;
+    }
+    const speed = b.speed + 1;
+    b.pos.x += (dx / dist) * speed;
+    b.pos.y += (dy / dist) * speed;
+  }
+
+  // Stun enemies on contact
+  for (const e of room.enemies) {
+    if (e.dead || e.stunTimer > 0) continue;
+    if (rectsOverlap(b.pos.x, b.pos.y, b.width, b.height, e.pos.x, e.pos.y, e.width, e.height)) {
+      e.stunTimer = 90; // Long stun
+      playHitSfx();
+      // Boomerang returns after hitting an enemy
+      if (!b.returning) b.returning = true;
+      // Weak enemies (1hp) die from boomerang
+      if (e.type === 'keese') {
+        e.health--;
+        if (e.health <= 0) {
+          e.dead = true;
+          playEnemyDieSfx();
+        }
+      }
+    }
+  }
+
+  // Magnet items toward player when boomerang touches them
+  for (const item of room.items) {
+    if (item.collected) continue;
+    if (rectsOverlap(b.pos.x - 4, b.pos.y - 4, b.width + 8, b.height + 8,
+      item.pos.x, item.pos.y, item.width, item.height)) {
+      // Pull item toward player
+      const dx = state.player.pos.x - item.pos.x;
+      const dy = state.player.pos.y - item.pos.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist > 2) {
+        item.pos.x += (dx / dist) * 3;
+        item.pos.y += (dy / dist) * 3;
+      }
+    }
+  }
+}
+
+// NES Zelda: Fairies in fairy ponds respawn after ~10 seconds.
+// Walk every room and tick down each fairy's respawnTimer, restoring it when the timer expires.
+function updateFairyRespawns(state: GameState) {
+  for (const room of state.rooms.values()) {
+    for (const item of room.items) {
+      if (item.type === 'fairy' && item.collected && item.respawnTimer !== undefined && item.respawnTimer > 0) {
+        item.respawnTimer--;
+        if (item.respawnTimer <= 0) {
+          item.collected = false;
+          item.respawnTimer = undefined;
+        }
+      }
+    }
+  }
+}
+
+function checkItemPickup(state: GameState, room: { items: import('./types').Item[] }) {
+  const p = state.player;
+  for (const item of room.items) {
+    if (item.collected) continue;
+    if (rectsOverlap(p.pos.x, p.pos.y, p.width, p.height,
+      item.pos.x, item.pos.y, item.width, item.height)) {
+      item.collected = true;
+      switch (item.type) {
+        case 'heart':
+          p.health = Math.min(p.health + 1, p.maxHealth);
+          playHeartSfx();
+          break;
+        case 'rupee':
+          p.rupees++;
+          playRupeeSfx();
+          break;
+        case 'red_rupee':
+          p.rupees += 5;
+          playRupeeSfx();
+          break;
+        case 'key':
+          p.keys++;
+          playKeySfx();
+          break;
+        case 'sword':
+          // BUG 8: Sword receive animation — 1.5s hold-above-head before dialog
+          p.hasSword = true;
+          p.receivingItem = true;
+          p.receivingItemTimer = 90; // 1.5s at 60fps
+          state.activeMessage = null;
+          state.messageTimer = 0;
+          playItemSfx();
+          break;
+        case 'fairy':
+          p.health = p.maxHealth; // full heal
+          playItemSfx();
+          state.activeMessage = 'A FAIRY RESTORED YOUR HEALTH!';
+          state.messageTimer = 120;
+          // FIX 10: fairies respawn 30s overworld (1800 frames) / 45s dungeon (2700 frames)
+          { const curRoom = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+            const isDungeonRoom = curRoom?.roomType === 'dungeon';
+            item.respawnTimer = isDungeonRoom ? 2700 : 1800; }
+          break;
+        case 'triforce':
+          state.gamePhase = 'win';
+          stopMusic();
+          playTriforceSfx();
+          break;
+        case 'bomb_pickup':
+          p.bombs += 4;
+          playItemSfx();
+          break;
+        case 'boomerang':
+          p.hasBoomerang = true;
+          playItemSfx();
+          state.activeMessage = 'YOU GOT THE BOOMERANG! PRESS B TO USE.';
+          state.messageTimer = 150;
+          break;
+        case 'candle':
+          p.hasCandle = true;
+          playItemSfx();
+          state.activeMessage = 'YOU GOT THE CANDLE! SELECT WITH TAB.';
+          state.messageTimer = 150;
+          break;
+        case 'shield':
+          p.hasShield = true;
+          p.hasUpgradedShield = true;
+          p.shieldDurability = 10;
+          p.shieldMaxDurability = 10;
+          playItemSfx();
+          state.activeMessage = 'UPGRADED SHIELD! 10 HIT DURABILITY!';
+          state.messageTimer = 150;
+          break;
+        case 'heart_container':
+          p.maxHealth++;
+          p.health = p.maxHealth;
+          playItemSfx();
+          state.activeMessage = 'HEART CONTAINER! MAX HEALTH UP!';
+          state.messageTimer = 150;
+          break;
+        case 'clock':
+          // BUG 7: Clock freezes all enemies for ~1.5s
+          { const clockRoom = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+            if (clockRoom) {
+              for (const ce of clockRoom.enemies) {
+                if (!ce.dead) ce.stunTimer = Math.max(ce.stunTimer, 90);
+              }
+            }
+          }
+          state.activeMessage = 'TIME STOPPED!';
+          state.messageTimer = 90;
+          playItemSfx();
+          break;
+      }
+    }
+  }
+}
+
+function checkWarpTiles(state: GameState, room: import('./types').Room) {
+  if (!room.warps || room.warps.length === 0) {
+    warpLockByState.set(state, null);
+    return;
+  }
+
+  const p = state.player;
+  const pcol = Math.round(p.pos.x / TILE_SIZE);
+  const prow = Math.round(p.pos.y / TILE_SIZE);
+  const activeWarpKey = `${state.currentScreen.x},${state.currentScreen.y}:${pcol},${prow}`;
+  const currentLock = warpLockByState.get(state) ?? null;
+
+  const standingOnWarp = room.warps.find(warp => warp.tileCol === pcol && warp.tileRow === prow);
+  if (!standingOnWarp) {
+    warpLockByState.set(state, null);
+    return;
+  }
+
+  if (currentLock === activeWarpKey) {
+    return;
+  }
+
+  const fromScreen = { x: state.currentScreen.x, y: state.currentScreen.y };
+  state.currentScreen = { x: standingOnWarp.targetScreen.x, y: standingOnWarp.targetScreen.y };
+  p.pos.x = standingOnWarp.spawnX;
+  p.pos.y = standingOnWarp.spawnY;
+  state.projectiles = [];
+  state.bombs = [];
+  state.boomerang = null;
+
+  // If exiting a cave (interior screen y>=1) to overworld (y<=0), trigger walk-out animation
+  const toOverworld = standingOnWarp.targetScreen.y <= 0 && fromScreen.y >= 1;
+  if (toOverworld) {
+    const emergeStartY = p.pos.y - TILE_SIZE;
+    state.warpEmerge = { active: true, startY: emergeStartY, endY: p.pos.y, progress: 0 };
+    p.pos.y = emergeStartY;
+    p.direction = 'down';
+  }
+
+  const destinationCol = Math.round(p.pos.x / TILE_SIZE);
+  const destinationRow = Math.round(p.pos.y / TILE_SIZE);
+  warpLockByState.set(state, `${state.currentScreen.x},${state.currentScreen.y}:${destinationCol},${destinationRow}`);
+  playScreenTransitionSfx();
+}
+
+// Pre-sword: only allow these screens (start + 1 screen in each direction + cave)
+const PRE_SWORD_ALLOWED = new Set([
+  '0,0', '0,-1', '1,0', '-1,0', '0,2', '0,1'
+]);
+
+export function isExitBlocked(state: GameState, dir: Direction): boolean {
+  if (state.player.hasSword) return false;
+  const room = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+  if (!room || !room.exits[dir]) return false;
+  const exit = room.exits[dir]!;
+  return !PRE_SWORD_ALLOWED.has(`${exit.screenX},${exit.screenY}`);
+}
+
+function checkScreenTransition(state: GameState, room: import('./types').Room) {
+  const p = state.player;
+  const maxX = (SCREEN_COLS - 1) * TILE_SIZE;
+  const maxY = (SCREEN_ROWS - 1) * TILE_SIZE;
+
+  let dir: Direction | null = null;
+  if (p.pos.x < 0) dir = 'left';
+  else if (p.pos.x > maxX) dir = 'right';
+  else if (p.pos.y < 0) dir = 'up';
+  else if (p.pos.y > maxY) dir = 'down';
+
+  if (dir && room.exits[dir]) {
+    // Block if pre-sword boundary
+    if (isExitBlocked(state, dir)) {
+      // Push player back & clamp
+      switch (dir) {
+        case 'left': p.pos.x = 0; break;
+        case 'right': p.pos.x = maxX; break;
+        case 'up': p.pos.y = 0; break;
+        case 'down': p.pos.y = maxY; break;
+      }
+      return;
+    }
+
+    const exit = room.exits[dir]!;
+    const prevScreen = { x: state.currentScreen.x, y: state.currentScreen.y };
+    state.currentScreen = { x: exit.screenX, y: exit.screenY };
+    state.projectiles = [];
+    state.bombs = [];
+    state.boomerang = null;
+    playScreenTransitionSfx();
+
+    // Start scroll transition
+    state.screenTransition = { active: true, direction: dir, progress: 0, prevScreen };
+
+    // Reposition player on opposite side
+    switch (dir) {
+      case 'left': p.pos.x = maxX - 2; break;
+      case 'right': p.pos.x = 2; break;
+      case 'up': p.pos.y = maxY - 2; break;
+      case 'down': p.pos.y = 2; break;
+    }
+  } else {
+    // Clamp within screen
+    p.pos.x = Math.max(0, Math.min(p.pos.x, maxX));
+    p.pos.y = Math.max(0, Math.min(p.pos.y, maxY));
+  }
+}
+
+/** Check if a projectile is coming from the direction the player faces (frontal block) */
+function isProjectileFrontal(projDir: Direction, playerDir: Direction): boolean {
+  // Player blocks projectiles coming FROM the direction they're facing
+  const opposites: Record<Direction, Direction> = { up: 'down', down: 'up', left: 'right', right: 'left' };
+  return projDir === opposites[playerDir];
+}
+
+function damagePlayer(state: GameState, damageAmount = 1, fromDirection?: Direction) {
+  const p = state.player;
+  // Pre-sword invincibility: take no damage but still get knockback
+  if (!p.hasSword) {
+    damageAmount = 0;
+  }
+  p.health -= damageAmount;
+  p.invincible = true;
+  p.invincibleTimer = INVINCIBLE_DURATION;
+  playDamageSfx();
+
+  // NES Zelda: knockback player away from damage source
+  if (fromDirection) {
+    const kbDir: Record<Direction, { dx: number; dy: number }> = {
+      up: { dx: 0, dy: 1 },    // hit from above, push down
+      down: { dx: 0, dy: -1 }, // hit from below, push up
+      left: { dx: 1, dy: 0 },  // hit from left, push right
+      right: { dx: -1, dy: 0 },
+    };
+    p.knockback = { ...kbDir[fromDirection], timer: KNOCKBACK_FRAMES };
+  } else {
+    // Infer knockback direction from player facing
+    const opposites: Record<Direction, Direction> = { up: 'down', down: 'up', left: 'right', right: 'left' };
+    const pushDir = opposites[p.direction];
+    const kbDir: Record<Direction, { dx: number; dy: number }> = {
+      up: { dx: 0, dy: -1 },
+      down: { dx: 0, dy: 1 },
+      left: { dx: -1, dy: 0 },
+      right: { dx: 1, dy: 0 },
+    };
+    p.knockback = { ...kbDir[pushDir], timer: KNOCKBACK_FRAMES };
+  }
+
+  if (p.health <= 0) {
+    p.knockback = null;
+    state.gamePhase = 'gameover';
+    stopMusic();
+    playGameOverSfx();
+  }
+}
+
+/** Returns true if tile (r,c) is deep water: surrounded on all 4 sides by water or edge-of-map */
+function isDeepWater(r: number, c: number, tiles: TileType[][]): boolean {
+  const dirs = [[-1,0],[1,0],[0,-1],[0,1]];
+  for (const [dr, dc] of dirs) {
+    const nr = r + dr, nc = c + dc;
+    // Out of bounds counts as "non-water" edge — shore is walkable
+    if (nr < 0 || nr >= SCREEN_ROWS || nc < 0 || nc >= SCREEN_COLS) return false;
+    if (tiles[nr][nc] !== 2) return false; // neighbour is not water → this is shore
+  }
+  return true; // all 4 neighbours are water → deep
+}
+
+function collidesWithTiles(x: number, y: number, w: number, h: number, tiles: TileType[][]): boolean {
+  // FIX 2: tile 2 (water) only blocks if it is deep water (all 4 neighbours also water)
+  // Shore/edge water tiles are walkable so Link can walk along the water's edge.
+  const alwaysSolid: TileType[] = [1, 4, 7, 9, 10, 11, 12]; // rock, tree, dungeon wall, locked door, bombable wall, grave, fence
+  const margin = 2;
+  const left = Math.floor((x + margin) / TILE_SIZE);
+  const right = Math.floor((x + w - margin - 1) / TILE_SIZE);
+  const top = Math.floor((y + margin) / TILE_SIZE);
+  const bottom = Math.floor((y + h - margin - 1) / TILE_SIZE);
+
+  for (let r = top; r <= bottom; r++) {
+    for (let c = left; c <= right; c++) {
+      if (r < 0 || r >= SCREEN_ROWS || c < 0 || c >= SCREEN_COLS) continue;
+      const t = tiles[r][c];
+      if (alwaysSolid.includes(t)) return true;
+      if (t === 2 && isDeepWater(r, c, tiles)) return true; // only deep water blocks
+    }
+  }
+  return false;
+}
+
+function checkNPCInteraction(state: GameState, room: import('./types').Room) {
+  const p = state.player;
+  for (const npc of room.npcs) {
+    if (npc.type === 'fire') continue; // decorative, no interaction
+    if (rectsOverlap(p.pos.x, p.pos.y, p.width, p.height,
+      npc.pos.x - 8, npc.pos.y - 8, npc.width + 16, npc.height + 16)) {
+      
+      // Merchant shop logic — FIX 5: only purchase on Z or Enter keypress
+      if (npc.type === 'merchant' && npc.shopItems) {
+        // Always show merchant message while near
+        if (state.messageTimer <= 0) {
+          state.activeMessage = npc.message;
+          state.messageTimer = 60;
+        }
+        // FIX 5: Only attempt purchase when Z or Enter is pressed
+        if (keys.has('z') || keys.has('enter')) {
+          for (const si of npc.shopItems) {
+            if (si.sold) continue;
+            if (p.rupees >= si.cost) {
+              si.sold = true;
+              p.rupees -= si.cost;
+              // Give the item
+              switch (si.type) {
+                case 'heart': p.health = Math.min(p.health + 1, p.maxHealth); playHeartSfx(); break;
+                case 'bomb_pickup': p.bombs += 4; playItemSfx(); break;
+                case 'key': p.keys++; playKeySfx(); break;
+                case 'candle':
+                  p.hasCandle = true;
+                  playItemSfx();
+                  break;
+                case 'shield':
+                  p.hasShield = true;
+                  p.shieldDurability = 99;
+                  p.shieldMaxDurability = 99;
+                  playItemSfx();
+                  break;
+              }
+              state.activeMessage = `BOUGHT FOR ${si.cost} RUPEES!`;
+              state.messageTimer = 90;
+            }
+            // FIX 5: If can't afford, do nothing (no message)
+            break; // only attempt first unsold item
+          }
+          keys.delete('z');
+          keys.delete('enter');
+        }
+        continue;
+      }
+      
+      // Regular NPC
+      // FIX 6: Skip old_man message - it only appears when sword is picked up
+      if (npc.type === 'old_man') {
+        continue;
+      }
+
+      if (npc.given) {
+        // Show message again but don't give item twice
+        if (state.messageTimer <= 0) {
+          state.activeMessage = npc.message;
+          state.messageTimer = 60;
+        }
+        continue;
+      }
+      state.activeMessage = npc.message;
+      state.messageTimer = 180;
+      if (npc.givesItem) {
+        npc.given = true;
+        // Actually give the item to the player
+        switch (npc.givesItem) {
+          case 'sword':
+            // BUG 8: Use receive animation for NPC-given sword too
+            p.hasSword = true;
+            p.receivingItem = true;
+            p.receivingItemTimer = 90;
+            state.activeMessage = null;
+            state.messageTimer = 0;
+            playItemSfx();
+            break;
+          case 'boomerang': p.hasBoomerang = true; playItemSfx(); state.activeMessage = 'YOU GOT THE BOOMERANG! PRESS B TO USE.'; state.messageTimer = 150; break;
+          case 'candle': p.hasCandle = true; playItemSfx(); state.activeMessage = 'YOU GOT THE CANDLE! SELECT WITH TAB.'; state.messageTimer = 150; break;
+          case 'shield': p.hasShield = true; p.shieldDurability = 3; p.shieldMaxDurability = 3; playItemSfx(); break;
+          case 'heart_container': p.maxHealth++; p.health = p.maxHealth; playItemSfx(); state.activeMessage = 'HEART CONTAINER! MAX HEALTH UP!'; state.messageTimer = 150; break;
+          case 'bomb_pickup': p.bombs += 4; playItemSfx(); break;
+          case 'key': p.keys++; playKeySfx(); break;
+          default: playItemSfx(); break;
+        }
+      }
+    }
+  }
+
+  // Locked door: if player has key and touches locked door tile, unlock it
+  const tileCol = Math.floor((p.pos.x + p.width / 2) / TILE_SIZE);
+  const checkRows = [
+    Math.floor(p.pos.y / TILE_SIZE) - 1,
+    Math.floor(p.pos.y / TILE_SIZE),
+    Math.floor((p.pos.y + p.height) / TILE_SIZE),
+  ];
+  for (const row of checkRows) {
+    for (let dc = -1; dc <= 1; dc++) {
+      const col = tileCol + dc;
+      if (row >= 0 && row < SCREEN_ROWS && col >= 0 && col < SCREEN_COLS) {
+        if (room.tiles[row][col] === 9 && p.keys > 0) {
+          room.tiles[row][col] = 6; // unlock to floor
+          p.keys--;
+          playKeySfx();
+        }
+      }
+    }
+  }
+}
+
+function rectsOverlap(x1: number, y1: number, w1: number, h1: number,
+  x2: number, y2: number, w2: number, h2: number): boolean {
+  return x1 < x2 + w2 && x1 + w1 > x2 && y1 < y2 + h2 && y1 + h1 > y2;
+}

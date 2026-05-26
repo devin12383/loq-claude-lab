@@ -1,0 +1,1905 @@
+import { GameState, Room, Player, Enemy, Projectile, Item, NPC, Boss, Bomb, Boomerang, TileType, Direction, TILE_SIZE, SCREEN_COLS, SCREEN_ROWS, HUD_HEIGHT, CANVAS_WIDTH, CANVAS_HEIGHT } from './types';
+import { isExitBlocked } from './engine';
+import { ENEMY_SPRITES, BOSS_SPRITES, LINK_SPRITES, NPC_SPRITES, ITEM_SPRITES } from './spriteMap';
+
+// Image cache for GIF sprites
+const imageCache = new Map<string, HTMLImageElement>();
+
+function loadImage(src: string): HTMLImageElement {
+  if (imageCache.has(src)) return imageCache.get(src)!;
+  const img = new Image();
+  img.src = src;
+  imageCache.set(src, img);
+  return img;
+}
+
+/**
+ * Preload all GIF sprites into imageCache before the game loop starts.
+ * Call once on component mount so sprites are decoded before first draw.
+ * Covers all spriteMap exports plus hardcoded attack/item paths not in spriteMap.
+ */
+export function preloadSprites(): void {
+  const allSpriteMaps = [
+    LINK_SPRITES, ENEMY_SPRITES, ITEM_SPRITES, NPC_SPRITES, BOSS_SPRITES,
+  ] as const;
+  for (const map of allSpriteMaps) {
+    for (const src of Object.values(map)) {
+      if (typeof src === 'string' && !imageCache.has(src)) {
+        const img = new Image();
+        img.src = src;
+        imageCache.set(src, img);
+      }
+    }
+  }
+
+  // Attack sprites referenced by literal path inside renderPlayer (not in spriteMap)
+  const extraSprites = [
+    '/sprites/link/Link (Normal) (Front) - Wooden Sword1.gif',
+    '/sprites/link/Link (Normal) (Front) - Wooden Sword2.gif',
+    '/sprites/link/Link (Normal) (Left) - Wooden Sword1.gif',
+    '/sprites/link/Link (Normal) (Left) - Wooden Sword2.gif',
+    '/sprites/link/Link (Normal) (Back) - Wooden Sword.gif',
+  ];
+  for (const src of extraSprites) {
+    if (!imageCache.has(src)) {
+      const img = new Image();
+      img.src = src;
+      imageCache.set(src, img);
+    }
+  }
+}
+
+// Keep tile/environment images for rendering that don't have GIF replacements
+const rockImg = new Image();
+rockImg.src = '/sprites/rock.png';
+const floorImg = new Image();
+floorImg.src = '/sprites/floor.png';
+const treeImg = new Image();
+treeImg.src = '/sprites/tree_sprite.png';
+const caveImg = new Image();
+caveImg.src = '/sprites/cave_entrance.png';
+const waterImg = new Image();
+waterImg.src = '/sprites/water.png';
+const sandImg = new Image();
+sandImg.src = '/sprites/sand.png';
+const pathImg = new Image();
+pathImg.src = '/sprites/path.png';
+const gravestoneImg = new Image();
+gravestoneImg.src = '/sprites/gravestone.png';
+const fenceImg = new Image();
+fenceImg.src = '/sprites/fence.png';
+const dungeonFloorImg = new Image();
+dungeonFloorImg.src = '/sprites/dungeon_floor.png';
+const dungeonWallImg = new Image();
+dungeonWallImg.src = '/sprites/dungeon_wall.png';
+const stairsImg = new Image();
+stairsImg.src = '/sprites/stairs.png';
+const lockedDoorImg = new Image();
+lockedDoorImg.src = '/sprites/locked_door.png';
+const swordImg = new Image();
+swordImg.src = '/sprites/sword.png';
+const shieldImg = new Image();
+shieldImg.src = '/sprites/shield.png';
+const fireballImg = new Image();
+fireballImg.src = '/sprites/fireball.png';
+const explosionImg = new Image();
+explosionImg.src = '/sprites/explosion.png';
+const candleImg = new Image();
+candleImg.src = '/sprites/candle.png';
+const fireImg = new Image();
+fireImg.src = '/sprites/fire.png';
+const heartImg = new Image();
+heartImg.src = '/sprites/heart.png';
+
+// NES 2C02-accurate color palette — all values snapped to real NES output
+const TILE_COLORS: Record<TileType, string> = {
+  0: '#F8E8B8',  // overworld grass — NES Zelda 1 flat tan/sand ground
+  1: '#A81000',  // brown-orange rock/mountain (NES $17)
+  2: '#0058F8',  // deep water blue (NES $12)
+  3: '#F8D878',  // sandy/shore (NES $28)
+  4: '#F8E8B8',  // tree base (matches grass)
+  5: '#A81000',  // cave surround (brown rock)
+  6: '#000000',  // dungeon floor (NES $0F)
+  7: '#6888FC',  // dungeon wall — NES Zelda 1 blue-grey (NES $12 variant)
+  8: '#503000',  // stairs (NES $38)
+  9: '#E45C10',  // locked door (NES $27)
+  10: '#6888FC', // bombable wall (same blue as dungeon wall)
+  11: '#F8E8B8', // gravestone (grass base)
+  12: '#F8E8B8', // fence (grass base)
+  13: '#C8A860', // path — NES Zelda 1 dirt path color
+};
+
+export function render(ctx: CanvasRenderingContext2D, state: GameState) {
+  // Force pixel-perfect rendering — no bilinear/bicubic smoothing on any sprite
+  ctx.imageSmoothingEnabled = false;
+  (ctx.canvas as HTMLCanvasElement).style.imageRendering = 'pixelated';
+  ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  if (state.gamePhase === 'title') { renderTitle(ctx); return; }
+  if (state.gamePhase === 'continue_screen') { renderContinueScreen(ctx); return; }
+  if (state.gamePhase === 'gameover') { renderGameOver(ctx); return; }
+  if (state.gamePhase === 'win') { renderWin(ctx); return; }
+
+  renderHUD(ctx, state.player, state.currentScreen, state.exploredRooms);
+  ctx.save();
+  ctx.translate(0, HUD_HEIGHT);
+
+  // Clip to game area (below HUD)
+  const gameW = SCREEN_COLS * TILE_SIZE;
+  const gameH = SCREEN_ROWS * TILE_SIZE;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, gameW, gameH);
+  ctx.clip();
+
+  const trans = state.screenTransition;
+  if (trans && trans.active) {
+    // Smooth scrolling transition — render both old and new rooms
+    const prevRoom = state.rooms.get(`${trans.prevScreen.x},${trans.prevScreen.y}`);
+    const newRoom = state.rooms.get(`${state.currentScreen.x},${state.currentScreen.y}`);
+    const p = trans.progress;
+
+    let oldOffX = 0, oldOffY = 0, newOffX = 0, newOffY = 0;
+    switch (trans.direction) {
+      case 'right': oldOffX = -p; newOffX = gameW - p; break;
+      case 'left':  oldOffX = p;  newOffX = -gameW + p; break;
+      case 'down':  oldOffY = -p; newOffY = gameH - p; break;
+      case 'up':    oldOffY = p;  newOffY = -gameH + p; break;
+    }
+
+    // Draw old room sliding out
+    // BUG 4: Strict bounds check — skip render if room is fully off-screen
+    if (prevRoom && oldOffX > -gameW && oldOffX < gameW && oldOffY > -gameH && oldOffY < gameH) {
+      ctx.save(); ctx.translate(oldOffX, oldOffY);
+      renderRoom(ctx, prevRoom);
+      renderItems(ctx, prevRoom.items);
+      renderNPCs(ctx, prevRoom.npcs);
+      renderEnemies(ctx, prevRoom.enemies);
+      ctx.restore();
+    }
+    // Draw new room sliding in
+    // BUG 4: Strict bounds check — skip render if room is fully off-screen
+    if (newRoom && newOffX > -gameW && newOffX < gameW && newOffY > -gameH && newOffY < gameH) {
+      ctx.save(); ctx.translate(newOffX, newOffY);
+      renderRoom(ctx, newRoom);
+      renderItems(ctx, newRoom.items);
+      renderNPCs(ctx, newRoom.npcs);
+      renderEnemies(ctx, newRoom.enemies);
+      // Render player sliding in with the new room
+      renderPlayer(ctx, state.player);
+      ctx.restore();
+    }
+  } else {
+    const key = `${state.currentScreen.x},${state.currentScreen.y}`;
+    const room = state.rooms.get(key);
+    if (room) {
+      renderRoom(ctx, room);
+      renderItems(ctx, room.items);
+      renderNPCs(ctx, room.npcs);
+      renderEnemies(ctx, room.enemies);
+      if (room.boss) renderBoss(ctx, room.boss);
+    }
+    renderProjectiles(ctx, state.projectiles);
+    renderBombs(ctx, state.bombs);
+    if (state.boomerang) renderBoomerang(ctx, state.boomerang);
+    renderPlayer(ctx, state.player);
+    renderPreSwordBarriers(ctx, state);
+
+    if (state.activeMessage) {
+      renderMessage(ctx, state.activeMessage);
+    }
+  }
+
+  ctx.restore(); // clip
+  ctx.restore();
+}
+function renderPreSwordBarriers(ctx: CanvasRenderingContext2D, state: GameState) {
+  const gameW = SCREEN_COLS * TILE_SIZE;
+  const gameH = SCREEN_ROWS * TILE_SIZE;
+  const dirs: Direction[] = ['up', 'down', 'left', 'right'];
+  const pulse = 0.25 + 0.15 * Math.sin(Date.now() / 400);
+
+  for (const dir of dirs) {
+    if (!isExitBlocked(state, dir)) continue;
+
+    ctx.save();
+    ctx.globalAlpha = pulse;
+
+    const iconSize = 12;
+    const sLoaded = swordImg.complete && swordImg.naturalWidth > 0;
+    const hLoaded = shieldImg.complete && shieldImg.naturalWidth > 0;
+
+    if (dir === 'left' || dir === 'right') {
+      const x = dir === 'left' ? 0 : gameW - iconSize;
+      const count = Math.floor(gameH / iconSize);
+      for (let i = 0; i < count; i++) {
+        const y = i * iconSize;
+        if (i % 2 === 0 && sLoaded) ctx.drawImage(swordImg, x, y, iconSize, iconSize);
+        else if (hLoaded) ctx.drawImage(shieldImg, x, y, iconSize, iconSize);
+      }
+      ctx.globalAlpha = pulse * 0.5;
+      ctx.fillStyle = '#F8D878';
+      ctx.fillRect(dir === 'left' ? 0 : gameW - 2, 0, 2, gameH);
+    } else {
+      const y = dir === 'up' ? 0 : gameH - iconSize;
+      const count = Math.floor(gameW / iconSize);
+      for (let i = 0; i < count; i++) {
+        const x = i * iconSize;
+        if (i % 2 === 0 && sLoaded) ctx.drawImage(swordImg, x, y, iconSize, iconSize);
+        else if (hLoaded) ctx.drawImage(shieldImg, x, y, iconSize, iconSize);
+      }
+      ctx.globalAlpha = pulse * 0.5;
+      ctx.fillStyle = '#F8D878';
+      ctx.fillRect(0, dir === 'up' ? 0 : gameH - 2, gameW, 2);
+    }
+    ctx.restore();
+  }
+}
+
+// Draw a single pixel (scaled to tile)
+function px(ctx: CanvasRenderingContext2D, bx: number, by: number, x: number, y: number, color: string) {
+  ctx.fillStyle = color;
+  ctx.fillRect(bx + x, by + y, 1, 1);
+}
+
+function renderRoom(ctx: CanvasRenderingContext2D, room: Room) {
+  const isCave = room.roomType === 'cave';
+  const isDungeon = room.roomType === 'dungeon';
+
+  for (let r = 0; r < SCREEN_ROWS; r++) {
+    for (let c = 0; c < SCREEN_COLS; c++) {
+      const tile = room.tiles[r][c];
+      const x = c * TILE_SIZE;
+      const y = r * TILE_SIZE;
+
+      // Base fill — always use flat color for grass (tile 0) and transparent-sprite tiles
+      // NOTE: floorImg was 1920×1920 AI image — bypassed in favor of flat NES color
+      // BUG 6: tile 3 (sand) also treated as flat grass — no sandy texture
+      const needsFloorBase = tile === 1 || tile === 3 || tile === 4 || tile === 5 || tile === 11 || tile === 12;
+      if (isCave || isDungeon) {
+        // Cave/dungeon: all non-wall tiles get black floor base
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+      } else if (needsFloorBase || tile === 0) {
+        // Overworld grass ground: flat NES-accurate tan (sand uses same color as grass)
+        ctx.fillStyle = TILE_COLORS[0];
+        ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+      } else {
+        ctx.fillStyle = TILE_COLORS[tile];
+        ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+      }
+
+      if (tile === 0) {
+        // skip — base fill handles grass
+      } else if (tile === 3) {
+        // BUG 6: Sand tile — render as flat grass (#F8E8B8), no texture or image
+        // Base fill (needsFloorBase includes tile 3) already drew the flat color above
+      } else if (tile === 4) {
+        drawTree(ctx, x, y, r, c);
+      } else if (tile === 1) {
+        drawBoulder(ctx, x, y);
+      } else if (tile === 2) {
+        drawWater(ctx, x, y);
+      } else if (tile === 5) {
+        drawCave(ctx, x, y);
+      } else if (tile === 6) {
+        // Dungeon/cave floor — flat black (#000000), FIX 3: no texture in caves
+        drawDungeonFloor(ctx, x, y, r, c, isCave);
+      } else if (tile === 7) {
+        // FIX 3: Cave walls = dark brown #8B4513, dungeon walls = blue #6888FC
+        drawDungeonWall(ctx, x, y, r, c, room.tiles, isCave);
+      } else if (tile === 8) {
+        // Stairs / exit opening — render as black floor in caves (just a gap)
+        if (isCave) {
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+        } else {
+          drawDungeonStairs(ctx, x, y);
+        }
+      } else if (tile === 9) {
+        drawLockedDoor(ctx, x, y);
+      } else if (tile === 10) {
+        drawBombableWall(ctx, x, y, r, c, room.tiles);
+      } else if (tile === 11) {
+        drawGravestone(ctx, x, y);
+      } else if (tile === 12) {
+        drawFence(ctx, x, y);
+      } else if (tile === 13) {
+        drawPath(ctx, x, y, r, c);
+      }
+    }
+  }
+}
+
+function drawDungeonFloor(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, c: number, isCave = false) {
+  // FIX 1: Cave floors are always solid flat black with no grid/pattern
+  if (isCave) {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+    return;
+  }
+
+  // Dungeon floors: use image if available, else fallback with grid
+  if (dungeonFloorImg.complete && dungeonFloorImg.naturalWidth > 0) {
+    ctx.drawImage(dungeonFloorImg, x, y, TILE_SIZE, TILE_SIZE);
+    return;
+  }
+  // Dungeon fallback
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+
+  // Dungeon floor grid pattern
+  ctx.fillRect(x, y, 1, 1);
+  ctx.fillRect(x + 8, y, 1, 1);
+  ctx.fillRect(x, y + 8, 1, 1);
+  ctx.fillRect(x + 8, y + 8, 1, 1);
+  const seed = (r * 13 + c * 7) % 5;
+  if (seed === 0) {
+    ctx.fillRect(x + 4, y + 4, 1, 1);
+  }
+}
+
+function drawDungeonWall(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, c: number, tiles: TileType[][], isCave = false) {
+  if (isCave) {
+    // FIX 2: Chunky NES mountain rock texture — dark brown base with lighter brown highlights
+    ctx.fillStyle = '#5C3317';  // Dark brown base
+    ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+
+    // Lighter brown highlights for chunky rock effect
+    ctx.fillStyle = '#8B4513';
+    // Top-left rock
+    ctx.fillRect(x + 1, y + 1, 4, 4);
+    // Top-right rock
+    ctx.fillRect(x + 11, y + 1, 4, 4);
+    // Bottom-left rock
+    ctx.fillRect(x + 2, y + 10, 4, 5);
+    // Bottom-right rock
+    ctx.fillRect(x + 10, y + 11, 4, 4);
+    // Center rocks
+    ctx.fillRect(x + 6, y + 5, 4, 4);
+    ctx.fillRect(x + 1, y + 6, 3, 3);
+    ctx.fillRect(x + 12, y + 7, 3, 3);
+
+    return;
+  }
+
+  // NES Zelda 1 dungeon walls: solid blue-grey (#6888FC)
+  // Outer border row/col uses burnt orange (#B85800) like NES dungeon surround
+  const isOuterEdge = r === 0 || r === SCREEN_ROWS - 1 || c === 0 || c === SCREEN_COLS - 1;
+  ctx.fillStyle = isOuterEdge ? '#B85800' : '#6888FC';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+
+  // Subtle mortar lines for inner walls
+  if (!isOuterEdge) {
+    ctx.fillStyle = '#4060C8';
+    ctx.fillRect(x, y + 8, TILE_SIZE, 1);
+    ctx.fillRect(x + 8, y, 1, 8);
+  }
+
+  // Inner edge shadows facing the room
+  const isFloor = (tr: number, tc: number) => {
+    if (tr < 0 || tr >= SCREEN_ROWS || tc < 0 || tc >= SCREEN_COLS) return false;
+    const t = tiles[tr][tc];
+    return t === 6 || t === 8 || t === 9;
+  };
+  ctx.fillStyle = '#000000';
+  if (isFloor(r + 1, c)) ctx.fillRect(x, y + 15, TILE_SIZE, 1);
+  if (isFloor(r - 1, c)) ctx.fillRect(x, y, TILE_SIZE, 1);
+  if (isFloor(r, c + 1)) ctx.fillRect(x + 15, y, 1, TILE_SIZE);
+  if (isFloor(r, c - 1)) ctx.fillRect(x, y, 1, TILE_SIZE);
+}
+
+function drawDungeonStairs(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  if (stairsImg.complete && stairsImg.naturalWidth > 0) {
+    ctx.drawImage(stairsImg, x, y, TILE_SIZE, TILE_SIZE);
+    return;
+  }
+  // Fallback
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  for (let i = 0; i < 4; i++) {
+    ctx.fillStyle = i % 2 === 0 ? '#AC7C00' : '#503000';
+    ctx.fillRect(x + 1, y + i * 4, TILE_SIZE - 2, 3);
+    ctx.fillStyle = '#F8B800';
+    ctx.fillRect(x + 1, y + i * 4, TILE_SIZE - 2, 1);
+  }
+  ctx.fillStyle = '#503000';
+  ctx.fillRect(x, y, 1, TILE_SIZE);
+  ctx.fillRect(x + 15, y, 1, TILE_SIZE);
+}
+
+function drawLockedDoor(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  if (lockedDoorImg.complete && lockedDoorImg.naturalWidth > 0) {
+    ctx.drawImage(lockedDoorImg, x, y, TILE_SIZE, TILE_SIZE);
+    return;
+  }
+  // Fallback
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  ctx.fillStyle = '#AC7C00';
+  ctx.fillRect(x + 1, y + 1, 14, 14);
+  ctx.fillStyle = '#FCA044';
+  ctx.fillRect(x + 2, y + 2, 12, 12);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(x + 7, y + 5, 2, 2);
+  ctx.fillRect(x + 7, y + 7, 2, 4);
+}
+
+function drawBombableWall(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, c: number, tiles: TileType[][]) {
+  // Base: same as dungeon wall
+  drawDungeonWall(ctx, x, y, r, c, tiles);
+  
+  // Crack pattern — diagonal cracks across the wall
+  ctx.fillStyle = '#000000';
+  // Main crack - X shape
+  ctx.fillRect(x + 4, y + 3, 1, 1);
+  ctx.fillRect(x + 5, y + 4, 1, 1);
+  ctx.fillRect(x + 6, y + 5, 1, 1);
+  ctx.fillRect(x + 7, y + 6, 2, 1);
+  ctx.fillRect(x + 9, y + 5, 1, 1);
+  ctx.fillRect(x + 10, y + 4, 1, 1);
+  ctx.fillRect(x + 11, y + 3, 1, 1);
+  // Lower crack
+  ctx.fillRect(x + 9, y + 7, 1, 1);
+  ctx.fillRect(x + 10, y + 8, 1, 1);
+  ctx.fillRect(x + 6, y + 7, 1, 1);
+  ctx.fillRect(x + 5, y + 8, 1, 1);
+  // Side cracks
+  ctx.fillRect(x + 3, y + 6, 1, 1);
+  ctx.fillRect(x + 12, y + 6, 1, 1);
+
+  // Lighter crack highlights
+  ctx.fillStyle = '#503000';
+  ctx.fillRect(x + 5, y + 3, 1, 1);
+  ctx.fillRect(x + 10, y + 3, 1, 1);
+  ctx.fillRect(x + 7, y + 5, 2, 1);
+  ctx.fillRect(x + 5, y + 7, 1, 1);
+  ctx.fillRect(x + 10, y + 7, 1, 1);
+  
+  // Tiny bomb insignia at bottom center — a small circle with a fuse
+  ctx.fillStyle = '#000000';
+  // Bomb body (3x3 circle)
+  ctx.fillRect(x + 6, y + 10, 4, 3);
+  ctx.fillRect(x + 7, y + 9, 2, 1);
+  ctx.fillRect(x + 7, y + 13, 2, 1);
+  // Fuse
+  ctx.fillStyle = '#503000';
+  ctx.fillRect(x + 8, y + 9, 1, 1);
+  ctx.fillRect(x + 9, y + 8, 1, 1);
+  // Fuse spark
+  ctx.fillStyle = '#AC7C00';
+  ctx.fillRect(x + 10, y + 8, 1, 1);
+}
+
+function drawGravestone(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  if (gravestoneImg.complete && gravestoneImg.naturalWidth > 0) {
+    ctx.drawImage(gravestoneImg, x, y, TILE_SIZE, TILE_SIZE);
+    return;
+  }
+  ctx.fillStyle = '#00A800';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  ctx.fillStyle = '#BCBCBC';
+  ctx.fillRect(x + 3, y + 3, 10, 11);
+  ctx.fillRect(x + 4, y + 2, 8, 12);
+  ctx.fillRect(x + 5, y + 1, 6, 1);
+}
+
+function drawFence(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  if (fenceImg.complete && fenceImg.naturalWidth > 0) {
+    ctx.drawImage(fenceImg, x, y, TILE_SIZE, TILE_SIZE);
+    return;
+  }
+  ctx.fillStyle = '#00A800';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  ctx.fillStyle = '#AC7C00';
+  ctx.fillRect(x + 1, y + 3, 3, 10);
+  ctx.fillRect(x + 12, y + 3, 3, 10);
+  ctx.fillRect(x, y + 5, TILE_SIZE, 2);
+  ctx.fillRect(x, y + 10, TILE_SIZE, 2);
+}
+
+function drawPath(ctx: CanvasRenderingContext2D, x: number, y: number, _r: number, _c: number) {
+  // Flat NES-accurate dirt path color — bypass pathImg (textured orange brick sprite)
+  ctx.fillStyle = '#C8A860';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+}
+
+function drawBoulder(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  if (rockImg.complete && rockImg.naturalWidth > 0) {
+    ctx.drawImage(rockImg, x, y, TILE_SIZE, TILE_SIZE);
+  } else {
+    // Fallback if image not loaded yet
+    ctx.fillStyle = '#A81000';
+    ctx.fillRect(x + 2, y + 1, 12, 14);
+    ctx.fillStyle = '#FCA044';
+    ctx.fillRect(x + 3, y + 2, 10, 4);
+  }
+}
+
+function drawTree(ctx: CanvasRenderingContext2D, x: number, y: number, _row: number, _col: number) {
+  if (treeImg.complete && treeImg.naturalWidth > 0) {
+    ctx.drawImage(treeImg, x, y, TILE_SIZE, TILE_SIZE);
+  } else {
+    // Fallback green square
+    ctx.fillStyle = '#00A800';
+    ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  }
+}
+
+function drawWater(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  if (waterImg.complete && waterImg.naturalWidth > 0) {
+    // Animate by alternating draw position slightly
+    const t = Math.floor(Date.now() / 400) % 2;
+    ctx.drawImage(waterImg, x, y, TILE_SIZE, TILE_SIZE);
+    // Overlay animated wave shimmer
+    if (t === 1) {
+      ctx.globalAlpha = 0.3;
+      ctx.fillStyle = '#3CBCFC';
+      ctx.fillRect(x, y + 4, TILE_SIZE, 2);
+      ctx.fillRect(x, y + 10, TILE_SIZE, 2);
+      ctx.globalAlpha = 1;
+    }
+    return;
+  }
+  ctx.fillStyle = '#0058F8';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  const t = Math.floor(Date.now() / 400) % 2;
+  ctx.fillStyle = '#3CBCFC';
+  const wy = t * 2;
+  ctx.fillRect(x, y + 2 + wy, TILE_SIZE, 3);
+  ctx.fillRect(x, y + 10 - wy, TILE_SIZE, 3);
+}
+
+function drawCave(ctx: CanvasRenderingContext2D, x: number, y: number) {
+  // NES Zelda cave — brown rock face with black opening
+  ctx.fillStyle = '#A81000';
+  ctx.fillRect(x, y, TILE_SIZE, TILE_SIZE);
+  ctx.fillStyle = '#FCA044';
+  ctx.fillRect(x + 1, y, 14, 3);
+  // Dark cave opening — large black arch
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(x + 3, y + 4, 10, 12);
+  ctx.fillRect(x + 4, y + 2, 8, 2);
+  ctx.fillRect(x + 5, y + 1, 6, 2);
+  // Stone arch highlight
+  ctx.fillStyle = '#FCA044';
+  ctx.fillRect(x + 4, y + 0, 8, 1);
+  ctx.fillRect(x + 2, y + 3, 1, 13);
+  ctx.fillRect(x + 13, y + 3, 1, 13);
+  // Shadow inside arch
+  ctx.fillStyle = '#881400';
+  ctx.fillRect(x + 1, y + 3, 1, 13);
+  ctx.fillRect(x + 14, y + 3, 1, 13);
+}
+
+/**
+ * Draw a full-size canvas-primitive sword extending from Link in the given direction.
+ * Called after the GIF draw in the attack block — guaranteed visible even if GIF hasn't decoded.
+ */
+function drawCanvasSword(ctx: CanvasRenderingContext2D, tx: number, ty: number, dir: string): void {
+  const bladeColor = '#C0C0C0';
+  const guardColor = '#808080';
+  const handleColor = '#8B4513';
+  ctx.imageSmoothingEnabled = false;
+  if (dir === 'down' || dir === 'south') {
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 7, ty + 16, 3, 14);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 4, ty + 14, 9, 3);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 7, ty + 28, 3, 6);
+  } else if (dir === 'up' || dir === 'north') {
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 7, ty - 14, 3, 14);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 4, ty, 9, 3);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 7, ty + 3, 3, 6);
+  } else if (dir === 'left' || dir === 'west') {
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx - 14, ty + 7, 14, 3);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx, ty + 4, 3, 9);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 3, ty + 7, 6, 3);
+  } else {
+    // right / east
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 16, ty + 7, 14, 3);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 13, ty + 4, 3, 9);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 7, ty + 7, 6, 3);
+  }
+}
+
+/**
+ * Draw a small (half-size) canvas sword on Link's hip — shown while walking with hasSword.
+ */
+function drawCanvasSwordSmall(ctx: CanvasRenderingContext2D, tx: number, ty: number, dir: string): void {
+  const bladeColor = '#C0C0C0';
+  const guardColor = '#808080';
+  const handleColor = '#8B4513';
+  ctx.imageSmoothingEnabled = false;
+  if (dir === 'down' || dir === 'south') {
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 13, ty + 8, 2, 7);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 11, ty + 7, 5, 2);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 13, ty + 14, 2, 3);
+  } else if (dir === 'up' || dir === 'north') {
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 13, ty + 2, 2, 7);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 11, ty + 8, 5, 2);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 13, ty + 10, 2, 3);
+  } else if (dir === 'left' || dir === 'west') {
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 2, ty + 13, 7, 2);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 8, ty + 11, 2, 5);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 10, ty + 13, 3, 2);
+  } else {
+    // right / east
+    ctx.fillStyle = bladeColor;
+    ctx.fillRect(tx + 7, ty + 13, 7, 2);
+    ctx.fillStyle = guardColor;
+    ctx.fillRect(tx + 6, ty + 11, 2, 5);
+    ctx.fillStyle = handleColor;
+    ctx.fillRect(tx + 3, ty + 13, 3, 2);
+  }
+}
+
+function renderPlayer(ctx: CanvasRenderingContext2D, player: Player) {
+  const { x, y } = player.pos;
+  ctx.imageSmoothingEnabled = false;
+
+  // BUG 3: Flash every 100ms (was 83ms). Alternates between normal and blue-ring sprite.
+  const flashFrame = player.invincible && Math.floor(Date.now() / 100) % 2 === 0;
+
+  // BUG 8: Sword receive animation — Link holds item above head for 1.5s
+  if (player.receivingItem) {
+    const itemFrame = Math.floor(Date.now() / 150) % 2;
+    const itemSrc = itemFrame === 0 ? LINK_SPRITES.item_1 : LINK_SPRITES.item_2;
+    const img = loadImage(itemSrc);
+    ctx.save();
+    ctx.globalCompositeOperation = 'source-over';
+    // Draw unconditionally — preloadSprites() ensures item sprites are decoded at startup.
+    const dw = Math.round(img.naturalWidth / 2) || 16;
+    const dh = Math.round(img.naturalHeight / 2) || 16;
+    ctx.drawImage(img, x + 8 - Math.round(dw / 2), y + 8 - Math.round(dh / 2), dw, dh);
+    ctx.restore();
+    return;
+  }
+
+  // BUG 2: Attack sprites — early-return block. property names match engine.ts exactly.
+  // player.attackTimer counts DOWN: ATTACK_DURATION(12) → 0.
+  // FIX 1: First half of swing (timer > 6) shows frame '1'; second half (≤ 6) shows frame '2'.
+  if (player.attacking) {
+    const frame = (player.attackTimer || 0) > 6 ? '1' : '2';
+    const dir = player.direction || 'down';
+    let src: string;
+    if (dir === 'down' || dir === 'south') {
+      src = `/sprites/link/Link (Normal) (Front) - Wooden Sword${frame}.gif`;
+    } else if (dir === 'up' || dir === 'north') {
+      src = `/sprites/link/Link (Normal) (Back) - Wooden Sword.gif`;
+    } else if (dir === 'left' || dir === 'west') {
+      src = `/sprites/link/Link (Normal) (Left) - Wooden Sword${frame}.gif`;
+    } else {
+      // 'right' / 'east' — mirror the left sprite
+      src = `/sprites/link/Link (Normal) (Left) - Wooden Sword${frame}.gif`;
+    }
+
+    const img = loadImage(src);
+    ctx.save();
+    ctx.imageSmoothingEnabled = false;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+
+    // Draw unconditionally — preloadSprites() ensures the image is decoded before first attack.
+    // || 16 guards against naturalWidth=0 on the rare frame before decode completes.
+    const dw = Math.round(img.naturalWidth / 2) || 16;
+    const dh = Math.round(img.naturalHeight / 2) || 16;
+    if (dir === 'right' || dir === 'east') {
+      ctx.translate(x + dw, y);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, 0, 0, dw, dh);
+    } else {
+      ctx.drawImage(img, x, y, dw, dh);
+    }
+
+    ctx.restore();
+
+    // Canvas-primitive sword overlay — drawn AFTER ctx.restore() so the right-direction
+    // translate/scale from the GIF block does not affect it.  Always visible regardless
+    // of whether the GIF has finished decoding.
+    ctx.save();
+    drawCanvasSword(ctx, x, y, dir);
+    ctx.restore();
+
+    return;
+  }
+
+  // BUG 2: Walk sprites — only reached when player.attacking is false.
+  const walkFrame = Math.floor(Date.now() / 200) % 2;
+  const walkVar = walkFrame === 0 ? '1' : '2';
+  let spriteSrc: string;
+  let flipH = false;
+  switch (player.direction) {
+    case 'up':    spriteSrc = LINK_SPRITES.walk_back; break;
+    case 'left':  spriteSrc = LINK_SPRITES[`walk_left_${walkVar}` as keyof typeof LINK_SPRITES]; break;
+    case 'right': spriteSrc = LINK_SPRITES[`walk_left_${walkVar}` as keyof typeof LINK_SPRITES]; flipH = true; break;
+    default:      spriteSrc = LINK_SPRITES[`walk_front_${walkVar}` as keyof typeof LINK_SPRITES]; break;
+  }
+
+  // BUG 3: Select blue ring sprite for the invincibility flash frame (walk-sized, body position)
+  let blueSrc: string;
+  switch (player.direction) {
+    case 'up':    blueSrc = LINK_SPRITES.blue_back; break;
+    case 'left':  blueSrc = LINK_SPRITES.blue_left_1; break;
+    case 'right': blueSrc = LINK_SPRITES.blue_left_1; break; // will flipH below
+    default:      blueSrc = LINK_SPRITES.blue_front_1; break;
+  }
+
+  const img = loadImage(spriteSrc);
+  ctx.save();
+  ctx.globalCompositeOperation = 'source-over';
+
+  if (flashFrame) {
+    // BUG 3: Flash frame — draw blue ring sprite at body (x, y). No attack offsets here.
+    // NEVER use source-atop or fillRect overlay — that caused the grey rectangle artifact.
+    const blueImg = loadImage(blueSrc);
+    if (blueImg.complete && blueImg.naturalWidth > 0) {
+      const bw = Math.round(blueImg.naturalWidth / 2);
+      const bh = Math.round(blueImg.naturalHeight / 2);
+      if (flipH) {
+        ctx.translate(x + bw, y);
+        ctx.scale(-1, 1);
+        ctx.drawImage(blueImg, 0, 0, bw, bh);
+      } else {
+        ctx.drawImage(blueImg, x, y, bw, bh);
+      }
+    } else if (img.complete && img.naturalWidth > 0) {
+      // Fallback: blue ring not loaded — brightness filter on walk sprite
+      ctx.filter = 'brightness(10)';
+      const dw = Math.round(img.naturalWidth / 2);
+      const dh = Math.round(img.naturalHeight / 2);
+      if (flipH) {
+        ctx.translate(x + dw, y);
+        ctx.scale(-1, 1);
+        ctx.drawImage(img, 0, 0, dw, dh);
+      } else {
+        ctx.drawImage(img, x, y, dw, dh);
+      }
+      ctx.filter = 'none';
+    } else {
+      // Fallback: procedural white flash silhouette
+      ctx.fillStyle = '#FCFCFC';
+      ctx.fillRect(x + 4, y + 3, 8, 13);
+    }
+  } else {
+    // Normal walk frame
+    if (img.complete && img.naturalWidth > 0) {
+      // Draw at half natural size: GIFs are 2x NES scale → 1x NES on canvas.
+      const dw = Math.round(img.naturalWidth / 2);
+      const dh = Math.round(img.naturalHeight / 2);
+      if (flipH) {
+        ctx.translate(x + dw, y);
+        ctx.scale(-1, 1);
+        ctx.drawImage(img, 0, 0, dw, dh);
+      } else {
+        ctx.drawImage(img, x, y, dw, dh);
+      }
+    } else {
+      // Fallback: minimal NES-style Link silhouette
+      ctx.fillStyle = '#00A800';
+      ctx.fillRect(x + 4, y + 6, 8, 6);
+      ctx.fillStyle = '#F8C878';
+      ctx.fillRect(x + 5, y + 3, 6, 4);
+      ctx.fillStyle = '#503000';
+      ctx.fillRect(x + 4, y + 12, 3, 3);
+      ctx.fillRect(x + 9, y + 12, 3, 3);
+    }
+  }
+
+  ctx.restore();
+
+  // FIX 2: Small carried sword on Link's hip — visible whenever he has the sword and is walking.
+  // Half-size version of the attack sword so it reads as "carried" rather than "swinging".
+  if (player.hasSword) {
+    ctx.save();
+    drawCanvasSwordSmall(ctx, x, y, player.direction || 'down');
+    ctx.restore();
+  }
+}
+
+function renderEnemies(ctx: CanvasRenderingContext2D, enemies: Enemy[]) {
+  const gameW = SCREEN_COLS * TILE_SIZE;
+  const gameH = SCREEN_ROWS * TILE_SIZE;
+  for (const e of enemies) {
+    if (e.dead) continue;
+    if (e.stunTimer > 0 && Math.floor(Date.now() / 80) % 2 === 0) continue;
+
+    const { x, y } = e.pos;
+    // BUG 4: Skip enemies outside the game area to prevent bleed
+    if (x < -TILE_SIZE || x > gameW + TILE_SIZE || y < -TILE_SIZE || y > gameH + TILE_SIZE) continue;
+    const frame = Math.floor(Date.now() / 200) % 2;
+
+    // FIX 11: Ensure clean composite mode before every enemy sprite draw
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+    ctx.imageSmoothingEnabled = false;
+
+    switch (e.type) {
+      case 'octorok': drawOctorok(ctx, x, y, frame, e.direction); break;
+      case 'moblin': drawMoblin(ctx, x, y, frame, e.direction); break;
+      case 'keese': drawKeese(ctx, x, y, e.direction); break;
+      case 'stalfos': drawStalfos(ctx, x, y, frame, e.direction); break;
+      case 'darknut': drawDarknut(ctx, x, y, frame, e.direction); break;
+      case 'wizzrobe': drawWizzrobe(ctx, x, y, frame, e.direction); break;
+      case 'lynel': drawLynel(ctx, x, y, frame, e.direction); break;
+      case 'leever': drawLeever(ctx, x, y, frame, e.direction); break;
+      case 'blade_trap': drawBladeTrap(ctx, x, y, e.direction); break;
+      case 'wallmaster': drawWallmaster(ctx, x, y, frame, e.direction); break;
+    }
+    // FIX 11: Reset composite mode after each enemy draw
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawOctorok(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  let spriteSrc: string;
+  let flipH = false;
+
+  switch (direction) {
+    case 'down': spriteSrc = ENEMY_SPRITES.octorok_red_front; break;
+    case 'up': spriteSrc = ENEMY_SPRITES.octorok_red_front; break;
+    case 'left': spriteSrc = ENEMY_SPRITES.octorok_red_left; break;
+    case 'right': spriteSrc = ENEMY_SPRITES.octorok_red_left; flipH = true; break;
+    default: spriteSrc = ENEMY_SPRITES.octorok_red_front;
+  }
+
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.save();
+  if (flipH) {
+    ctx.translate(x + 16, y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, 0, 0, 16, 16);
+  } else {
+    ctx.drawImage(img, x, y, 16, 16);
+  }
+  ctx.restore();
+}
+
+function drawMoblin(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  let spriteSrc: string;
+  let flipH = false;
+
+  switch (direction) {
+    case 'down': spriteSrc = ENEMY_SPRITES.moblin_red_front; break;
+    case 'up': spriteSrc = ENEMY_SPRITES.moblin_red_back; break;
+    case 'left': spriteSrc = ENEMY_SPRITES.moblin_red_left; break;
+    case 'right': spriteSrc = ENEMY_SPRITES.moblin_red_left; flipH = true; break;
+    default: spriteSrc = ENEMY_SPRITES.moblin_red_front;
+  }
+
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.save();
+  if (flipH) {
+    ctx.translate(x + 16, y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, 0, 0, 16, 16);
+  } else {
+    ctx.drawImage(img, x, y, 16, 16);
+  }
+  ctx.restore();
+}
+
+function drawKeese(ctx: CanvasRenderingContext2D, x: number, y: number, direction: Direction) {
+  const spriteSrc = ENEMY_SPRITES.keese_red;
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.drawImage(img, x, y, 16, 16);
+}
+
+function drawStalfos(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  const spriteSrc = ENEMY_SPRITES.stalfos;
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.drawImage(img, x, y, 16, 16);
+}
+function drawDarknut(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  let spriteSrc: string;
+  let flipH = false;
+
+  switch (direction) {
+    case 'down': spriteSrc = ENEMY_SPRITES.darknut_red_front; break;
+    case 'up': spriteSrc = ENEMY_SPRITES.darknut_red_back; break;
+    case 'left': spriteSrc = ENEMY_SPRITES.darknut_red_left; break;
+    case 'right': spriteSrc = ENEMY_SPRITES.darknut_red_left; flipH = true; break;
+    default: spriteSrc = ENEMY_SPRITES.darknut_red_front;
+  }
+
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.save();
+  if (flipH) {
+    ctx.translate(x + 16, y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, 0, 0, 16, 16);
+  } else {
+    ctx.drawImage(img, x, y, 16, 16);
+  }
+  ctx.restore();
+}
+
+function drawWizzrobe(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  let spriteSrc: string;
+
+  switch (direction) {
+    case 'up': spriteSrc = ENEMY_SPRITES.wizzrobe_red_back; break;
+    case 'down':
+    case 'left':
+    case 'right':
+    default: spriteSrc = ENEMY_SPRITES.wizzrobe_red_front;
+  }
+
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  // Keep flicker effect
+  const flicker = Math.sin(Date.now() / 150) > 0;
+  ctx.globalAlpha = flicker ? 1 : 0.6;
+  ctx.drawImage(img, x, y, 16, 16);
+  ctx.globalAlpha = 1;
+}
+
+function drawLynel(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  let spriteSrc: string;
+  let flipH = false;
+
+  switch (direction) {
+    case 'down': spriteSrc = ENEMY_SPRITES.lynel_red_front; break;
+    case 'up': spriteSrc = ENEMY_SPRITES.lynel_red_back; break;
+    case 'left': spriteSrc = ENEMY_SPRITES.lynel_red_left; break;
+    case 'right': spriteSrc = ENEMY_SPRITES.lynel_red_left; flipH = true; break;
+    default: spriteSrc = ENEMY_SPRITES.lynel_red_front;
+  }
+
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.save();
+  if (flipH) {
+    ctx.translate(x + 16, y);
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, 0, 0, 16, 16);
+  } else {
+    ctx.drawImage(img, x, y, 16, 16);
+  }
+  ctx.restore();
+}
+
+function drawLeever(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  const phase = Math.sin(Date.now() / 300);
+  const emerged = phase > -0.3;
+
+  if (emerged) {
+    const spriteSrc = ENEMY_SPRITES.leever_red;
+    const img = loadImage(spriteSrc);
+    if (img.complete && img.naturalWidth > 0) {
+      ctx.drawImage(img, x, y, 16, 16);
+    }
+  }
+  // Submerge animation is handled by emerge/submerge logic in game engine
+}
+
+function drawBladeTrap(ctx: CanvasRenderingContext2D, x: number, y: number, direction: Direction) {
+  const spriteSrc = ENEMY_SPRITES.trap;
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.drawImage(img, x, y, 16, 16);
+}
+
+function drawWallmaster(ctx: CanvasRenderingContext2D, x: number, y: number, frame: number, direction: Direction) {
+  const spriteSrc = ENEMY_SPRITES.wallmaster;
+  const img = loadImage(spriteSrc);
+  if (!img.complete || img.naturalWidth === 0) return;
+
+  ctx.drawImage(img, x, y, 16, 16);
+}
+
+function renderNPCs(ctx: CanvasRenderingContext2D, npcs: NPC[]) {
+  for (const npc of npcs) {
+    const { x, y } = npc.pos;
+    ctx.imageSmoothingEnabled = false;
+
+    if (npc.type === 'old_man') {
+      // FIX 3: NES Zelda old man with visible white beard
+      // White pointed hood/hat on top
+      ctx.fillStyle = '#FCFCFC';
+      ctx.fillRect(x + 3, y, 10, 5);      // Hood body
+      ctx.fillRect(x + 7, y - 1, 2, 1);   // Pointed tip
+
+      // Face - tan/orange skin tone
+      ctx.fillStyle = '#F8C878';
+      ctx.fillRect(x + 4, y + 3, 8, 4);   // Face area
+
+      // Eyes
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(x + 6, y + 4, 1, 1);   // Left eye
+      ctx.fillRect(x + 10, y + 4, 1, 1);  // Right eye
+
+      // WHITE BEARD - prominent in center of face
+      ctx.fillStyle = '#FCFCFC';
+      ctx.fillRect(x + 7, y + 5, 2, 2);   // Beard center
+
+      // Red robe body
+      ctx.fillStyle = '#F83800';
+      ctx.fillRect(x + 2, y + 7, 12, 8);  // Main robe body
+
+      // White chest/belly area - stands out from red robe
+      ctx.fillStyle = '#FCFCFC';
+      ctx.fillRect(x + 5, y + 8, 6, 5);   // White chest
+
+      // Black legs/boots
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(x + 5, y + 14, 2, 2);  // Left leg
+      ctx.fillRect(x + 9, y + 14, 2, 2);  // Right leg
+    } else if (npc.type === 'merchant') {
+      // Use merchant GIF sprite
+      const img = loadImage(NPC_SPRITES.merchant);
+      if (img.complete && img.naturalWidth > 0) {
+        ctx.drawImage(img, x, y, 16, 16);
+      } else {
+        // Fallback: green-robed figure
+        ctx.fillStyle = '#00A800';
+        ctx.fillRect(x + 3, y + 5, 10, 9);
+        ctx.fillStyle = '#006800';
+        ctx.fillRect(x + 4, y + 5, 8, 2);
+        ctx.fillStyle = '#F8C878';
+        ctx.fillRect(x + 5, y + 2, 6, 4);
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(x + 6, y + 3, 1, 1);
+        ctx.fillRect(x + 9, y + 3, 1, 1);
+      }
+      // Show shop UI and items
+      if (npc.shopItems) {
+        drawBitmapText(ctx, "BUY SOMETHIN'", x - 56, y - 20, '#F8D878');
+        drawBitmapText(ctx, 'WILL YA!', x - 32, y - 12, '#F8D878');
+        const itemColors: Record<string, string> = {
+          bomb_pickup: '#A81000', candle: '#F8D800', shield: '#F83800',
+          heart: '#F83800', rupee: '#0058F8', fairy: '#F878F8',
+        };
+        let ix = x - 48;
+        for (const si of npc.shopItems) {
+          if (!si.sold) {
+            ctx.fillStyle = itemColors[si.type] ?? '#FCFCFC';
+            ctx.fillRect(ix + 4, y + 20, 8, 8);
+            drawBitmapText(ctx, `${si.cost}`, ix + 2, y + 30, '#FCFCFC');
+          }
+          ix += 32;
+        }
+        drawBitmapText(ctx, 'Z=BUY', x - 8, y + 42, '#7C7C7C');
+      }
+    } else if (npc.type === 'fire') {
+      // NES Zelda cave flames — use sprite for authentic look with flickering animation
+      const flicker = Math.floor(Date.now() / 120) % 3;
+      const flickerYOffset = [0, -1, -2][flicker];
+
+      if (fireImg.complete && fireImg.naturalWidth > 0) {
+        // Use fire sprite at proper size with flicker animation
+        ctx.drawImage(fireImg, x, y + flickerYOffset, 16, 16);
+      } else if (candleImg.complete && candleImg.naturalWidth > 0) {
+        ctx.drawImage(candleImg, x, y + flickerYOffset, 16, 16);
+      } else {
+        // Fallback: procedural flame
+        ctx.fillStyle = '#F83800';
+        ctx.fillRect(x + 3, y + 1 + flickerYOffset, 10, 8);
+        ctx.fillStyle = '#FCA044';
+        ctx.fillRect(x + 4, y + 3 + flickerYOffset, 8, 6);
+        ctx.fillStyle = '#F8D878';
+        ctx.fillRect(x + 5, y + 5 + flickerYOffset, 6, 3);
+      }
+    }
+  }
+}
+
+function renderBoss(ctx: CanvasRenderingContext2D, boss: Boss) {
+  if (boss.dead) return;
+  const { x, y } = boss.pos;
+  ctx.imageSmoothingEnabled = false;
+
+  const hurt = boss.hurtTimer > 0 && Math.floor(Date.now() / 60) % 2 === 0;
+  if (hurt) ctx.globalAlpha = 0.6;
+
+  // Use aquamentus GIF sprite (animated)
+  const spriteSrc = BOSS_SPRITES.aquamentus_1;
+  const img = loadImage(spriteSrc);
+  if (img.complete && img.naturalWidth > 0) {
+    ctx.drawImage(img, x, y, boss.width, boss.height);
+  } else {
+    // Fallback solid color
+    ctx.fillStyle = '#00A800';
+    ctx.fillRect(x, y, boss.width, boss.height);
+  }
+
+  if (hurt) ctx.globalAlpha = 1;
+
+  // Health bar
+  const barW = 30, barX = x + 1, barY = y - 6;
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(barX, barY, barW, 3);
+  ctx.fillStyle = '#F83800';
+  ctx.fillRect(barX, barY, Math.max(0, (boss.health / boss.maxHealth) * barW), 3);
+}
+
+function renderBombs(ctx: CanvasRenderingContext2D, bombs: Bomb[]) {
+  for (const bomb of bombs) {
+    const { x, y } = bomb.pos;
+    if (bomb.exploding) {
+      const progress = 1 - (bomb.explosionTimer / 30);
+      const size = 16 + progress * 24;
+      const cx = x + 8 - size / 2;
+      const cy = y + 8 - size / 2;
+      ctx.globalAlpha = Math.max(0, 1 - progress * 0.8);
+      if (explosionImg.complete && explosionImg.naturalWidth > 0) {
+        ctx.drawImage(explosionImg, cx, cy, size, size);
+      } else {
+        ctx.fillStyle = progress < 0.3 ? '#FCFCFC' : '#F87858';
+        ctx.fillRect(cx, cy, size, size);
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      // Bomb sitting on ground — flashing as timer counts down
+      const flash = bomb.timer < 30 && Math.floor(Date.now() / 100) % 2 === 0;
+      
+      // Bomb body
+      ctx.fillStyle = flash ? '#FCFCFC' : '#000000';
+      ctx.fillRect(x + 3, y + 4, 10, 10);
+      ctx.fillRect(x + 4, y + 3, 8, 12);
+      ctx.fillRect(x + 5, y + 2, 6, 14);
+      // Highlight
+      ctx.fillStyle = flash ? '#D8D8D8' : '#7C7C7C';
+      ctx.fillRect(x + 5, y + 4, 3, 3);
+      // Fuse
+      ctx.fillStyle = '#AC7C00';
+      ctx.fillRect(x + 7, y + 1, 2, 2);
+      ctx.fillRect(x + 8, y + 0, 2, 1);
+      // Fuse spark
+      if (Math.floor(Date.now() / 150) % 2 === 0) {
+        ctx.fillStyle = '#F87858';
+        ctx.fillRect(x + 9, y - 1, 2, 2);
+        ctx.fillStyle = '#F8B800';
+        ctx.fillRect(x + 10, y - 1, 1, 1);
+      }
+    }
+  }
+}
+
+function renderBoomerang(ctx: CanvasRenderingContext2D, boom: Boomerang) {
+  const { x, y } = boom.pos;
+  const frame = boom.spinFrame % 4;
+  
+  // NES-faithful boomerang — L-shaped, rotates through 4 frames
+  const color = '#AC7C00'; // brown wood
+  const highlight = '#F8B800'; // lighter wood
+  const outline = '#503000'; // dark outline
+
+  ctx.save();
+  ctx.translate(x + 4, y + 4);
+  
+  // Rotate based on spin frame
+  ctx.rotate((frame * Math.PI) / 2);
+  
+  // L-shaped boomerang sprite (centered at 0,0)
+  // Outline
+  ctx.fillStyle = outline;
+  ctx.fillRect(-4, -4, 8, 3);
+  ctx.fillRect(-4, -4, 3, 8);
+  ctx.fillRect(-4, 1, 3, 3);
+  ctx.fillRect(1, -4, 3, 3);
+  
+  // Main body
+  ctx.fillStyle = color;
+  ctx.fillRect(-3, -3, 6, 2);
+  ctx.fillRect(-3, -3, 2, 6);
+  
+  // Highlight on top edges
+  ctx.fillStyle = highlight;
+  ctx.fillRect(-2, -3, 4, 1);
+  ctx.fillRect(-3, -2, 1, 3);
+  
+  // Inner corner detail
+  ctx.fillStyle = outline;
+  ctx.fillRect(-1, -1, 1, 1);
+  
+  ctx.restore();
+  
+  // Trail sparkle
+  if (boom.spinFrame % 3 === 0) {
+    ctx.fillStyle = '#F8B800';
+    ctx.fillRect(x + 3 + Math.random() * 3, y + 3 + Math.random() * 3, 1, 1);
+  }
+}
+
+function renderMessage(ctx: CanvasRenderingContext2D, message: string) {
+  // FIX 7: Dialog box at BOTTOM of screen - solid black rectangle, white Press Start 2P text, TWO LINES
+  const boxY = SCREEN_ROWS * TILE_SIZE - 40;
+  const boxX = 4;
+  const boxWidth = SCREEN_COLS * TILE_SIZE - 8;
+  const boxHeight = 38;
+
+  // Solid black rectangle (no border, no rounded corners)
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(boxX, boxY, boxWidth, boxHeight);
+
+  // White text in Press Start 2P style (bitmap font) - two lines
+  // Split message into two lines for sword room dialog
+  if (message.includes("DANGEROUS") && message.includes("TAKE THIS")) {
+    drawBitmapTextCentered(ctx, "IT'S DANGEROUS TO GO ALONE!", SCREEN_COLS * TILE_SIZE / 2, boxY + 8, '#F8F8F8');
+    drawBitmapTextCentered(ctx, "TAKE THIS.", SCREEN_COLS * TILE_SIZE / 2, boxY + 22, '#F8F8F8');
+  } else {
+    // For other messages, center single line
+    drawBitmapTextCentered(ctx, message, SCREEN_COLS * TILE_SIZE / 2, boxY + 14, '#F8F8F8');
+  }
+}
+
+function renderProjectiles(ctx: CanvasRenderingContext2D, projectiles: Projectile[]) {
+  for (const p of projectiles) {
+    if (p.fromPlayer) {
+      if (p.projectileType === 'candle_flame') {
+        // Candle flame: animated flicker — sample same clock as NPC fire for consistency
+        const flicker = Math.floor(Date.now() / 120) % 3;
+        const flickerY = [0, -1, -2][flicker];
+        if (fireImg.complete && fireImg.naturalWidth > 0) {
+          ctx.drawImage(fireImg, p.pos.x + 2, p.pos.y + 2 + flickerY, 12, 12);
+        } else {
+          // Procedural candle flame
+          ctx.fillStyle = '#F83800';
+          ctx.fillRect(p.pos.x + 5, p.pos.y + 4 + flickerY, 6, 6);
+          ctx.fillStyle = '#FCA044';
+          ctx.fillRect(p.pos.x + 6, p.pos.y + 5 + flickerY, 4, 4);
+          ctx.fillStyle = '#F8D878';
+          ctx.fillRect(p.pos.x + 7, p.pos.y + 6 + flickerY, 2, 2);
+        }
+      } else {
+        // Sword beam: bright white/yellow beam — NES-accurate short beam sprite
+        ctx.fillStyle = '#F8F878'; // NES yellow-white
+        ctx.fillRect(p.pos.x + 3, p.pos.y + 3, 10, 10);
+        ctx.fillStyle = '#FCFCFC';
+        ctx.fillRect(p.pos.x + 5, p.pos.y + 5, 6, 6);
+      }
+    } else {
+      // Enemy/boss fireball
+      if (fireballImg.complete && fireballImg.naturalWidth > 0) {
+        ctx.drawImage(fireballImg, p.pos.x, p.pos.y, 16, 16);
+      } else if (fireImg.complete && fireImg.naturalWidth > 0) {
+        ctx.drawImage(fireImg, p.pos.x + 2, p.pos.y + 2, 12, 12);
+      } else {
+        ctx.fillStyle = '#AC7C00';
+        ctx.fillRect(p.pos.x + 5, p.pos.y + 5, 6, 6);
+        ctx.fillStyle = '#FCA044';
+        ctx.fillRect(p.pos.x + 6, p.pos.y + 6, 4, 3);
+      }
+    }
+  }
+}
+
+function renderItems(ctx: CanvasRenderingContext2D, items: Item[]) {
+  const gameW = SCREEN_COLS * TILE_SIZE;
+  const gameH = SCREEN_ROWS * TILE_SIZE;
+  for (const item of items) {
+    if (item.collected) continue;
+    const { x, y } = item.pos;
+    // BUG 4: Skip items outside the game area to prevent bleed
+    if (x < -TILE_SIZE || x > gameW + TILE_SIZE || y < -TILE_SIZE || y > gameH + TILE_SIZE) continue;
+    const bob = Math.sin(Date.now() / 300) * 2;
+    ctx.imageSmoothingEnabled = false;
+
+    switch (item.type) {
+      case 'heart': {
+        const img = loadImage(ITEM_SPRITES.heart);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 4, y + 4 + bob, 8, 8);
+        } else {
+          ctx.fillStyle = '#F83800';
+          ctx.fillRect(x + 3, y + 3 + bob, 4, 3);
+          ctx.fillRect(x + 9, y + 3 + bob, 4, 3);
+          ctx.fillRect(x + 2, y + 5 + bob, 12, 4);
+          ctx.fillRect(x + 3, y + 9 + bob, 10, 2);
+          ctx.fillRect(x + 5, y + 11 + bob, 6, 2);
+          ctx.fillRect(x + 7, y + 13 + bob, 2, 1);
+          ctx.fillStyle = '#F87858';
+          ctx.fillRect(x + 4, y + 4 + bob, 2, 2);
+        }
+        break;
+      }
+      case 'rupee': {
+        const img = loadImage(ITEM_SPRITES.rupee);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 2, y + bob, 12, 14);
+        } else {
+          ctx.fillStyle = '#0078F8';
+          ctx.fillRect(x + 7, y + 2 + bob, 2, 2);
+          ctx.fillRect(x + 5, y + 4 + bob, 6, 2);
+          ctx.fillRect(x + 4, y + 6 + bob, 8, 3);
+          ctx.fillRect(x + 5, y + 9 + bob, 6, 2);
+          ctx.fillRect(x + 7, y + 11 + bob, 2, 2);
+        }
+        break;
+      }
+      case 'red_rupee': {
+        const img = loadImage(ITEM_SPRITES.rupee);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 2, y + bob, 12, 14);
+        } else {
+          ctx.fillStyle = '#F83800';
+          ctx.fillRect(x + 7, y + 2 + bob, 2, 2);
+          ctx.fillRect(x + 5, y + 4 + bob, 6, 2);
+          ctx.fillRect(x + 4, y + 6 + bob, 8, 3);
+          ctx.fillRect(x + 5, y + 9 + bob, 6, 2);
+          ctx.fillRect(x + 7, y + 11 + bob, 2, 2);
+        }
+        break;
+      }
+      case 'key': {
+        const img = loadImage(ITEM_SPRITES.key);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 4, y + 1 + bob, 8, 14);
+        } else {
+          ctx.fillStyle = '#F8B800';
+          ctx.fillRect(x + 5, y + 2 + bob, 6, 5);
+          ctx.fillRect(x + 7, y + 7 + bob, 2, 6);
+        }
+        break;
+      }
+      case 'sword': {
+        // FIX 3: Canvas-primitive sword — always visible, zero image-loading dependency.
+        // Silver blade pointing UP, gold crossguard, brown handle. Black outline pops on dark floor.
+        ctx.save();
+        ctx.imageSmoothingEnabled = false;
+        ctx.fillStyle = '#303030';
+        ctx.fillRect(x + 6, y + 1, 4, 13);   // dark outline shadow
+        ctx.fillStyle = '#E0E0E0';
+        ctx.fillRect(x + 7, y + 1, 2, 8);    // blade shaft
+        ctx.fillStyle = '#FCFCFC';
+        ctx.fillRect(x + 7, y + 1, 1, 4);    // blade highlight
+        ctx.fillStyle = '#A0A0A0';
+        ctx.fillRect(x + 7, y + 8, 2, 1);    // blade tip
+        ctx.fillStyle = '#F8B800';
+        ctx.fillRect(x + 5, y + 9, 6, 2);    // gold crossguard
+        ctx.fillStyle = '#AC7C00';
+        ctx.fillRect(x + 5, y + 10, 6, 1);   // crossguard shadow
+        ctx.fillStyle = '#8B4513';
+        ctx.fillRect(x + 7, y + 11, 2, 4);   // brown handle grip
+        ctx.fillStyle = '#F8B800';
+        ctx.fillRect(x + 6, y + 14, 4, 1);   // pommel
+        ctx.restore();
+        break;
+      }
+      case 'fairy': {
+        const fairyBob = Math.sin(Date.now() / 200) * 3;
+        const img = loadImage(NPC_SPRITES.fairy);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 2, y + fairyBob, 12, 14);
+          const sparkle = Math.floor(Date.now() / 150) % 4;
+          ctx.fillStyle = 'rgba(255, 255, 200, 0.7)';
+          if (sparkle === 0) ctx.fillRect(x + 2, y + 3 + fairyBob, 1, 1);
+          if (sparkle === 1) ctx.fillRect(x + 13, y + 5 + fairyBob, 1, 1);
+          if (sparkle === 2) ctx.fillRect(x + 4, y + 12 + fairyBob, 1, 1);
+          if (sparkle === 3) ctx.fillRect(x + 11, y + 1 + fairyBob, 1, 1);
+        } else {
+          ctx.fillStyle = '#F85898';
+          ctx.fillRect(x + 6, y + 4 + fairyBob, 4, 6);
+          ctx.fillRect(x + 7, y + 3 + fairyBob, 2, 8);
+          ctx.fillStyle = '#A4E4FC';
+          const wingFlap = Math.sin(Date.now() / 100) > 0;
+          if (wingFlap) {
+            ctx.fillRect(x + 2, y + 3 + fairyBob, 4, 3);
+            ctx.fillRect(x + 10, y + 3 + fairyBob, 4, 3);
+          } else {
+            ctx.fillRect(x + 2, y + 6 + fairyBob, 4, 3);
+            ctx.fillRect(x + 10, y + 6 + fairyBob, 4, 3);
+          }
+        }
+        break;
+      }
+      case 'triforce': {
+        const img = loadImage(ITEM_SPRITES.triforce);
+        if (img.complete && img.naturalWidth > 0) {
+          const glow2 = 0.7 + Math.sin(Date.now() / 200) * 0.3;
+          ctx.globalAlpha = glow2;
+          ctx.drawImage(img, x + 2, y + 2 + bob, 12, 12);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = 'rgba(255, 255, 200, 0.4)';
+          ctx.fillRect(x + 4, y + 4 + bob, 8, 8);
+        } else {
+          const glow = Math.sin(Date.now() / 200) * 30 + 225;
+          ctx.fillStyle = `rgb(${glow}, ${glow * 0.85}, 0)`;
+          ctx.fillRect(x + 7, y + 1 + bob, 2, 2);
+          ctx.fillRect(x + 5, y + 3 + bob, 6, 2);
+          ctx.fillRect(x + 3, y + 5 + bob, 10, 2);
+          ctx.fillRect(x + 1, y + 7 + bob, 14, 3);
+        }
+        break;
+      }
+      case 'bomb_pickup': {
+        const img = loadImage(ITEM_SPRITES.bomb);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 3, y + 1 + bob, 10, 14);
+        } else {
+          ctx.fillStyle = '#000000';
+          ctx.fillRect(x + 5, y + 5 + bob, 6, 7);
+          ctx.fillRect(x + 6, y + 4 + bob, 4, 9);
+          ctx.fillStyle = '#AC7C00';
+          ctx.fillRect(x + 7, y + 2 + bob, 2, 3);
+        }
+        break;
+      }
+      case 'boomerang': {
+        const img = loadImage(ITEM_SPRITES.boomerang);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 5, y + 4 + bob, 6, 8);
+        } else {
+          ctx.fillStyle = '#AC7C00';
+          ctx.fillRect(x + 4, y + 3 + bob, 8, 2);
+          ctx.fillRect(x + 4, y + 3 + bob, 2, 8);
+        }
+        break;
+      }
+      case 'shield': {
+        const img = loadImage(ITEM_SPRITES.key);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 1, y + bob, 14, 16);
+        } else {
+          ctx.fillStyle = '#0058F8';
+          ctx.fillRect(x + 3, y + 2 + bob, 10, 12);
+        }
+        break;
+      }
+      case 'heart_container': {
+        const pulse = Math.sin(Date.now() / 250) * 2;
+        const img = loadImage(ITEM_SPRITES.heart);
+        if (img.complete && img.naturalWidth > 0) {
+          ctx.drawImage(img, x + 2, y + 2 + bob + pulse, 12, 12);
+        } else {
+          ctx.fillStyle = '#F83800';
+          ctx.fillRect(x + 2, y + 1 + bob + pulse, 5, 4);
+          ctx.fillRect(x + 9, y + 1 + bob + pulse, 5, 4);
+          ctx.fillRect(x + 1, y + 4 + bob + pulse, 14, 5);
+          ctx.fillRect(x + 2, y + 9 + bob + pulse, 12, 2);
+          ctx.fillRect(x + 4, y + 11 + bob + pulse, 8, 2);
+          ctx.fillRect(x + 6, y + 13 + bob + pulse, 4, 1);
+          ctx.fillStyle = '#FCFCFC';
+          ctx.fillRect(x + 3, y + 2 + bob + pulse, 2, 2);
+        }
+        break;
+      }
+      case 'candle': {
+        if (candleImg.complete && candleImg.naturalWidth > 0) {
+          ctx.drawImage(candleImg, x + 2, y + bob, 12, 16);
+        } else {
+          ctx.fillStyle = '#F8B800';
+          ctx.fillRect(x + 6, y + 5 + bob, 4, 8);
+          ctx.fillStyle = '#F87858';
+          ctx.fillRect(x + 6, y + 1 + bob, 4, 4);
+        }
+        break;
+      }
+      case 'clock': {
+        // BUG 7: Clock item — NES-accurate gold clock face
+        const cy2 = y + 8 + bob;
+        ctx.fillStyle = '#F8B800'; // gold body
+        ctx.fillRect(x + 4, cy2 - 5, 8, 8);
+        ctx.fillRect(x + 3, cy2 - 4, 10, 6);
+        ctx.fillStyle = '#503000'; // dark face
+        ctx.fillRect(x + 5, cy2 - 4, 6, 6);
+        // Clock hands
+        ctx.fillStyle = '#FCFCFC';
+        ctx.fillRect(x + 7, cy2 - 4, 1, 3); // 12-o'clock hand (vertical)
+        ctx.fillRect(x + 7, cy2 - 1, 2, 1); // 3-o'clock hand (horizontal)
+        // Bells on top
+        ctx.fillStyle = '#F8B800';
+        ctx.fillRect(x + 5, cy2 - 7, 2, 2);
+        ctx.fillRect(x + 9, cy2 - 7, 2, 2);
+        break;
+      }
+    }
+  }
+}
+
+// ── Bitmap pixel font (5×5 glyphs) for crisp HUD text ──
+const GLYPH_W = 5;
+const GLYPH_H = 5;
+const GLYPHS: Record<string, number[]> = {
+  'A': [0,1,1,1,0, 1,0,0,0,1, 1,1,1,1,1, 1,0,0,0,1, 1,0,0,0,1],
+  'B': [1,1,1,1,0, 1,0,0,0,1, 1,1,1,1,0, 1,0,0,0,1, 1,1,1,1,0],
+  'C': [0,1,1,1,0, 1,0,0,0,0, 1,0,0,0,0, 1,0,0,0,0, 0,1,1,1,0],
+  'D': [1,1,1,0,0, 1,0,0,1,0, 1,0,0,0,1, 1,0,0,1,0, 1,1,1,0,0],
+  'E': [1,1,1,1,1, 1,0,0,0,0, 1,1,1,0,0, 1,0,0,0,0, 1,1,1,1,1],
+  'F': [1,1,1,1,1, 1,0,0,0,0, 1,1,1,0,0, 1,0,0,0,0, 1,0,0,0,0],
+  'G': [0,1,1,1,0, 1,0,0,0,0, 1,0,1,1,1, 1,0,0,0,1, 0,1,1,1,0],
+  'H': [1,0,0,0,1, 1,0,0,0,1, 1,1,1,1,1, 1,0,0,0,1, 1,0,0,0,1],
+  'I': [1,1,1,1,1, 0,0,1,0,0, 0,0,1,0,0, 0,0,1,0,0, 1,1,1,1,1],
+  'J': [0,0,0,0,1, 0,0,0,0,1, 0,0,0,0,1, 1,0,0,0,1, 0,1,1,1,0],
+  'K': [1,0,0,1,0, 1,0,1,0,0, 1,1,0,0,0, 1,0,1,0,0, 1,0,0,1,0],
+  'L': [1,0,0,0,0, 1,0,0,0,0, 1,0,0,0,0, 1,0,0,0,0, 1,1,1,1,1],
+  'M': [1,0,0,0,1, 1,1,0,1,1, 1,0,1,0,1, 1,0,0,0,1, 1,0,0,0,1],
+  'N': [1,0,0,0,1, 1,1,0,0,1, 1,0,1,0,1, 1,0,0,1,1, 1,0,0,0,1],
+  'O': [0,1,1,1,0, 1,0,0,0,1, 1,0,0,0,1, 1,0,0,0,1, 0,1,1,1,0],
+  'P': [1,1,1,1,0, 1,0,0,0,1, 1,1,1,1,0, 1,0,0,0,0, 1,0,0,0,0],
+  'Q': [0,1,1,1,0, 1,0,0,0,1, 1,0,1,0,1, 1,0,0,1,0, 0,1,1,0,1],
+  'R': [1,1,1,1,0, 1,0,0,0,1, 1,1,1,1,0, 1,0,1,0,0, 1,0,0,1,0],
+  'S': [0,1,1,1,1, 1,0,0,0,0, 0,1,1,1,0, 0,0,0,0,1, 1,1,1,1,0],
+  'T': [1,1,1,1,1, 0,0,1,0,0, 0,0,1,0,0, 0,0,1,0,0, 0,0,1,0,0],
+  'U': [1,0,0,0,1, 1,0,0,0,1, 1,0,0,0,1, 1,0,0,0,1, 0,1,1,1,0],
+  'V': [1,0,0,0,1, 1,0,0,0,1, 0,1,0,1,0, 0,1,0,1,0, 0,0,1,0,0],
+  'W': [1,0,0,0,1, 1,0,0,0,1, 1,0,1,0,1, 1,1,0,1,1, 1,0,0,0,1],
+  'X': [1,0,0,0,1, 0,1,0,1,0, 0,0,1,0,0, 0,1,0,1,0, 1,0,0,0,1],
+  'Y': [1,0,0,0,1, 0,1,0,1,0, 0,0,1,0,0, 0,0,1,0,0, 0,0,1,0,0],
+  'Z': [1,1,1,1,1, 0,0,0,1,0, 0,0,1,0,0, 0,1,0,0,0, 1,1,1,1,1],
+  '0': [0,1,1,1,0, 1,0,0,1,1, 1,0,1,0,1, 1,1,0,0,1, 0,1,1,1,0],
+  '1': [0,0,1,0,0, 0,1,1,0,0, 0,0,1,0,0, 0,0,1,0,0, 0,1,1,1,0],
+  '2': [0,1,1,1,0, 1,0,0,0,1, 0,0,1,1,0, 0,1,0,0,0, 1,1,1,1,1],
+  '3': [1,1,1,1,0, 0,0,0,0,1, 0,1,1,1,0, 0,0,0,0,1, 1,1,1,1,0],
+  '4': [1,0,0,1,0, 1,0,0,1,0, 1,1,1,1,1, 0,0,0,1,0, 0,0,0,1,0],
+  '5': [1,1,1,1,1, 1,0,0,0,0, 1,1,1,1,0, 0,0,0,0,1, 1,1,1,1,0],
+  '6': [0,1,1,1,0, 1,0,0,0,0, 1,1,1,1,0, 1,0,0,0,1, 0,1,1,1,0],
+  '7': [1,1,1,1,1, 0,0,0,1,0, 0,0,1,0,0, 0,1,0,0,0, 0,1,0,0,0],
+  '8': [0,1,1,1,0, 1,0,0,0,1, 0,1,1,1,0, 1,0,0,0,1, 0,1,1,1,0],
+  '9': [0,1,1,1,0, 1,0,0,0,1, 0,1,1,1,1, 0,0,0,0,1, 0,1,1,1,0],
+  'x': [0,0,0,0,0, 1,0,0,0,1, 0,1,0,1,0, 0,0,1,0,0, 0,1,0,1,0],
+  ':': [0,0,0,0,0, 0,0,1,0,0, 0,0,0,0,0, 0,0,1,0,0, 0,0,0,0,0],
+  ' ': [0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0],
+  '-': [0,0,0,0,0, 0,0,0,0,0, 1,1,1,1,1, 0,0,0,0,0, 0,0,0,0,0],
+  '.': [0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,1,0,0],
+  '!': [0,0,1,0,0, 0,0,1,0,0, 0,0,1,0,0, 0,0,0,0,0, 0,0,1,0,0],
+  '?': [0,1,1,1,0, 1,0,0,0,1, 0,0,1,1,0, 0,0,0,0,0, 0,0,1,0,0],
+  '\'': [0,0,1,0,0, 0,0,1,0,0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,0,0],
+  '&': [0,1,1,0,0, 1,0,0,1,0, 0,1,1,0,1, 1,0,0,1,0, 0,1,1,0,1],
+  '+': [0,0,0,0,0, 0,0,1,0,0, 0,1,1,1,0, 0,0,1,0,0, 0,0,0,0,0],
+  '>': [1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,1,0,0,0, 1,0,0,0,0],
+  'r': [0,0,0,0,0, 1,0,1,1,0, 1,1,0,0,0, 1,0,0,0,0, 1,0,0,0,0],
+};
+
+function bitmapTextWidth(text: string, scale = 1): number {
+  return text.length * (GLYPH_W + 1) * scale - scale;
+}
+
+function drawBitmapTextCentered(ctx: CanvasRenderingContext2D, text: string, centerX: number, y: number, color: string, scale = 1) {
+  const w = bitmapTextWidth(text, scale);
+  drawBitmapText(ctx, text, Math.round(centerX - w / 2), y, color, scale);
+}
+
+function drawBitmapText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, color: string, scale = 1) {
+  ctx.fillStyle = color;
+  let cx = x;
+  for (const ch of text) {
+    const g = GLYPHS[ch] || GLYPHS[ch.toUpperCase()];
+    if (g) {
+      for (let row = 0; row < GLYPH_H; row++) {
+        for (let col = 0; col < GLYPH_W; col++) {
+          if (g[row * GLYPH_W + col]) {
+            ctx.fillRect(cx + col * scale, y + row * scale, scale, scale);
+          }
+        }
+      }
+    }
+    cx += (GLYPH_W + 1) * scale;
+  }
+}
+
+function renderHUD(ctx: CanvasRenderingContext2D, player: Player, currentScreen?: import('./types').Position, exploredRooms?: Set<string>) {
+  // BUG 1: Wrap in save/restore so HUD state (fillStyle, strokeStyle, lineWidth, globalAlpha)
+  // cannot pollute the game area rendering below
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, CANVAS_WIDTH, HUD_HEIGHT);
+  ctx.clip();
+  (ctx as any).imageSmoothingEnabled = false;
+
+  // Background
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, HUD_HEIGHT);
+
+  // Border
+  ctx.fillStyle = '#7C7C7C';
+  ctx.fillRect(0, HUD_HEIGHT - 1, CANVAS_WIDTH, 1);
+
+  // "LIFE" label
+  drawBitmapText(ctx, 'LIFE', 8, 2, '#F83800');
+
+  // Hearts
+  for (let i = 0; i < player.maxHealth; i++) {
+    const hx = 8 + i * 10;
+    const hy = 14;
+    if (i < player.health) {
+      if (heartImg.complete && heartImg.naturalWidth > 0) {
+        ctx.drawImage(heartImg, hx - 1, hy, 10, 10);
+      } else {
+        ctx.fillStyle = '#F83800';
+        ctx.fillRect(hx, hy, 3, 2);
+        ctx.fillRect(hx + 5, hy, 3, 2);
+        ctx.fillRect(hx - 1, hy + 2, 10, 3);
+        ctx.fillRect(hx + 1, hy + 5, 6, 2);
+        ctx.fillRect(hx + 3, hy + 7, 2, 1);
+      }
+    } else {
+      ctx.globalAlpha = 0.3;
+      if (heartImg.complete && heartImg.naturalWidth > 0) {
+        ctx.drawImage(heartImg, hx - 1, hy, 10, 10);
+      } else {
+        ctx.fillStyle = '#000000';
+        ctx.fillRect(hx, hy, 3, 2);
+        ctx.fillRect(hx + 5, hy, 3, 2);
+        ctx.fillRect(hx - 1, hy + 2, 10, 3);
+        ctx.fillRect(hx + 1, hy + 5, 6, 2);
+        ctx.fillRect(hx + 3, hy + 7, 2, 1);
+      }
+      ctx.globalAlpha = 1.0;
+    }
+  }
+
+  // Rupee icon + count
+  ctx.fillStyle = '#0078F8';
+  ctx.fillRect(8, 30, 4, 6);
+  ctx.fillRect(9, 29, 2, 1);
+  ctx.fillRect(9, 36, 2, 1);
+  drawBitmapText(ctx, `x${player.rupees}`, 16, 30, '#FCFCFC');
+
+  // Key icon + count
+  ctx.fillStyle = '#F8B800';
+  ctx.fillRect(56, 29, 4, 3);
+  ctx.fillRect(57, 32, 2, 5);
+  ctx.fillRect(57, 35, 3, 1);
+  drawBitmapText(ctx, `x${player.keys}`, 64, 30, '#FCFCFC');
+
+  // Bomb icon + count
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(96, 29, 6, 6);
+  ctx.fillRect(97, 28, 4, 8);
+  ctx.fillStyle = '#7C7C7C';
+  ctx.fillRect(97, 30, 2, 2);
+  ctx.fillStyle = '#AC7C00';
+  ctx.fillRect(99, 27, 1, 2);
+  drawBitmapText(ctx, `x${player.bombs}`, 104, 30, '#FCFCFC');
+
+  // Sword indicator (A button)
+  if (player.hasSword) {
+    drawBitmapText(ctx, 'A', 140, 26, '#FCFCFC');
+    if (swordImg.complete && swordImg.naturalWidth > 0) {
+      ctx.drawImage(swordImg, 136, 33, 6, 12);
+    } else {
+      ctx.fillStyle = '#BCBCBC';
+      ctx.fillRect(138, 33, 2, 8);
+      ctx.fillStyle = '#F8B800';
+      ctx.fillRect(136, 40, 6, 2);
+    }
+  }
+
+  // B-button selected item indicator
+  const bx = 155, by = 26;
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(bx - 2, by, 18, 18);
+  ctx.strokeStyle = '#7C7C7C';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(bx - 2, by, 18, 18);
+  drawBitmapText(ctx, 'B', bx, by + 1, '#FCFCFC');
+
+  // Draw selected item icon
+  const ix = bx + 3, iy = by + 6;
+  if (player.selectedItem === 'boomerang' && player.hasBoomerang) {
+    ctx.fillStyle = '#AC7C00';
+    ctx.fillRect(ix, iy, 5, 2);
+    ctx.fillRect(ix, iy, 2, 5);
+    ctx.fillStyle = '#F8B800';
+    ctx.fillRect(ix + 1, iy, 3, 1);
+  } else if (player.selectedItem === 'bomb') {
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(ix + 1, iy + 1, 5, 5);
+    ctx.fillStyle = '#AC7C00';
+    ctx.fillRect(ix + 3, iy, 1, 2);
+  } else if (player.selectedItem === 'candle' && player.hasCandle) {
+    if (candleImg.complete && candleImg.naturalWidth > 0) {
+      ctx.drawImage(candleImg, ix, iy, 7, 9);
+    } else {
+      ctx.fillStyle = '#F8B800';
+      ctx.fillRect(ix + 2, iy + 2, 3, 5);
+    }
+  }
+  // Tab hint
+  drawBitmapText(ctx, 'TAB', bx - 2, by + 15, '#7C7C7C');
+
+  // Shield indicator with durability bar
+  if (player.hasShield) {
+    if (shieldImg.complete && shieldImg.naturalWidth > 0) {
+      ctx.drawImage(shieldImg, 178, 29, 10, 12);
+    } else {
+      ctx.fillStyle = player.hasUpgradedShield ? '#0078F8' : '#0058F8';
+      ctx.fillRect(180, 31, 5, 8);
+      ctx.fillRect(181, 30, 3, 10);
+      ctx.fillStyle = '#F0D0B0';
+      ctx.fillRect(182, 31, 1, 6);
+      ctx.fillRect(180, 34, 5, 1);
+    }
+    const barW = 12;
+    const durRatio = player.shieldDurability / player.shieldMaxDurability;
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(178, 42, barW, 2);
+    ctx.fillStyle = durRatio > 0.3 ? '#00A800' : '#F83800';
+    ctx.fillRect(178, 42, Math.ceil(barW * durRatio), 2);
+  }
+
+  // Minimap — strictly isolated: explicit save/clip/restore so no state or draw call
+  // can escape this block. Only colored dots are drawn here — never game sprites.
+  // STEP 4 FIX: clip to exactly the minimap rect (max 80×60 per spec, actual 40×40).
+  const mapX = CANVAS_WIDTH - 48;  // top-RIGHT corner of HUD
+  const mapY = 4;
+  const mapW = 40;
+  const mapH = 40;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(mapX, mapY, mapW, mapH);
+  ctx.clip();
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(mapX, mapY, mapW, mapH);
+  ctx.strokeStyle = '#7C7C7C';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(mapX, mapY, mapW, mapH);
+
+  if (exploredRooms && currentScreen) {
+    const isDungeon = currentScreen.y <= -2;
+    const cellW = isDungeon ? 5 : 4;
+    const cellH = isDungeon ? 4 : 4;
+    const centerX = mapX + mapW / 2;
+    const centerY = mapY + mapH / 2;
+
+    exploredRooms.forEach(key => {
+      const [sx, sy] = key.split(',').map(Number);
+      const rx = centerX + (sx - currentScreen.x) * cellW - cellW / 2;
+      const ry = centerY + (sy - currentScreen.y) * cellH - cellH / 2;
+      // Bounds check: only draw if dot is inside minimap area
+      if (rx >= mapX && rx + cellW <= mapX + mapW && ry >= mapY && ry + cellH <= mapY + mapH) {
+        ctx.fillStyle = isDungeon ? '#0058F8' : '#00A800';
+        ctx.fillRect(rx, ry, cellW - 1, cellH - 1);
+      }
+    });
+
+    const blink = Math.floor(Date.now() / 300) % 2 === 0;
+    if (blink) {
+      ctx.fillStyle = '#FCFCFC';
+      ctx.fillRect(centerX - 1, centerY - 1, 3, 3);
+    } else {
+      ctx.fillStyle = '#00FC00';
+      ctx.fillRect(centerX - 1, centerY - 1, 3, 3);
+    }
+  }
+  // End minimap — restore clip and state to outer HUD context
+  ctx.restore();
+
+  // BUG 1: Restore all state changed during HUD render
+  ctx.restore();
+}
+
+function renderTitle(ctx: CanvasRenderingContext2D) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  ctx.strokeStyle = '#F8B800';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(8, 8, CANVAS_WIDTH - 16, CANVAS_HEIGHT - 16);
+  ctx.strokeStyle = '#AC7C00';
+  ctx.strokeRect(12, 12, CANVAS_WIDTH - 24, CANVAS_HEIGHT - 24);
+
+  // Title
+  drawBitmapTextCentered(ctx, 'THE LEGEND OF', CANVAS_WIDTH / 2, 45, '#F83800', 2);
+  drawBitmapTextCentered(ctx, 'STONE', CANVAS_WIDTH / 2, 68, '#F8B800', 3);
+
+  // Sword + shield icon
+  ctx.fillStyle = '#BCBCBC';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 1, 95, 2, 24);
+  ctx.fillStyle = '#FCFCFC';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 1, 95, 2, 4);
+  ctx.fillStyle = '#F8B800';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 6, 117, 12, 3);
+  ctx.fillStyle = '#AC7C00';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 2, 120, 4, 6);
+
+  ctx.fillStyle = '#0078F8';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 10, 100, 7, 12);
+  ctx.fillStyle = '#F0D0B0';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 8, 103, 3, 6);
+
+  const show = Math.floor(Date.now() / 500) % 2 === 0;
+  if (show) {
+    drawBitmapTextCentered(ctx, 'PRESS ENTER', CANVAS_WIDTH / 2, 150, '#FCFCFC', 2);
+  }
+
+  drawBitmapTextCentered(ctx, 'WASD:MOVE SPACE:SWORD B:ITEM TAB:SWAP', CANVAS_WIDTH / 2, 182, '#7C7C7C');
+}
+
+function renderContinueScreen(ctx: CanvasRenderingContext2D) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  ctx.strokeStyle = '#F8B800';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(10, 10, CANVAS_WIDTH - 20, CANVAS_HEIGHT - 20);
+
+  drawBitmapTextCentered(ctx, 'LEGEND OF STONE', CANVAS_WIDTH / 2, 40, '#F8B800', 2);
+
+  // Heart icon
+  ctx.fillStyle = '#F83800';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 5, 60, 4, 3);
+  ctx.fillRect(CANVAS_WIDTH / 2 + 1, 60, 4, 3);
+  ctx.fillRect(CANVAS_WIDTH / 2 - 6, 62, 12, 4);
+  ctx.fillRect(CANVAS_WIDTH / 2 - 4, 66, 8, 2);
+  ctx.fillRect(CANVAS_WIDTH / 2 - 2, 68, 4, 2);
+
+  const sel = Math.floor(Date.now() / 500) % 2 === 0;
+
+  drawBitmapTextCentered(ctx, 'CONTINUE', CANVAS_WIDTH / 2, 98, '#FCFCFC', 2);
+  drawBitmapTextCentered(ctx, 'PRESS C OR 1', CANVAS_WIDTH / 2, 114, '#7C7C7C');
+
+  drawBitmapTextCentered(ctx, 'NEW GAME', CANVAS_WIDTH / 2, 136, '#FCFCFC', 2);
+  drawBitmapTextCentered(ctx, 'PRESS N OR 2', CANVAS_WIDTH / 2, 152, '#7C7C7C');
+
+  if (sel) {
+    drawBitmapText(ctx, '>', CANVAS_WIDTH / 2 - 65, 98, '#F8B800', 2);
+  }
+}
+
+function renderGameOver(ctx: CanvasRenderingContext2D) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  drawBitmapTextCentered(ctx, 'GAME OVER', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 40, '#F83800', 3);
+
+  // Skull icon
+  ctx.fillStyle = '#BCBCBC';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 5, CANVAS_HEIGHT / 2 - 18, 10, 7);
+  ctx.fillStyle = '#000';
+  ctx.fillRect(CANVAS_WIDTH / 2 - 3, CANVAS_HEIGHT / 2 - 16, 2, 2);
+  ctx.fillRect(CANVAS_WIDTH / 2 + 1, CANVAS_HEIGHT / 2 - 16, 2, 2);
+
+  const show = Math.floor(Date.now() / 500) % 2 === 0;
+  if (show) {
+    drawBitmapTextCentered(ctx, 'ENTER: CONTINUE', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 6, '#FCFCFC');
+  }
+
+  drawBitmapTextCentered(ctx, 'N: NEW GAME', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 22, '#7C7C7C');
+  drawBitmapTextCentered(ctx, 'ITEMS AND PROGRESS SAVED', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 38, '#7C7C7C');
+}
+
+function renderWin(ctx: CanvasRenderingContext2D) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  const glow = Math.sin(Date.now() / 300) * 30 + 225;
+  const r = Math.round(glow);
+  const g = Math.round(glow * 0.85);
+  const glowColor = `rgb(${r}, ${g}, 0)`;
+
+  drawBitmapTextCentered(ctx, 'YOU FOUND THE', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 36, glowColor, 2);
+  drawBitmapTextCentered(ctx, 'TRIFORCE!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 - 12, glowColor, 3);
+
+  drawBitmapTextCentered(ctx, 'CONGRATULATIONS!', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 20, '#FCFCFC', 2);
+
+  const show = Math.floor(Date.now() / 500) % 2 === 0;
+  if (show) {
+    drawBitmapTextCentered(ctx, 'PRESS ENTER TO PLAY AGAIN', CANVAS_WIDTH / 2, CANVAS_HEIGHT / 2 + 46, '#FCFCFC');
+  }
+}

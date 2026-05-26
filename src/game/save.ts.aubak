@@ -1,0 +1,322 @@
+import { GameState, Player, TILE_SIZE } from './types';
+import { buildWorldMap } from './maps';
+import {
+  applyDungeonMutationsToRooms, copyDungeonMutationsTo,
+  copyRedDoorFlagTo,
+} from './engine';
+
+const SAVE_KEY = 'legend_of_stone_save';
+
+export interface SaveData {
+  health: number;
+  maxHealth: number;
+  rupees: number;
+  keys: number;
+  bombs: number;
+  hasSword: boolean;
+  hasFireSword?: boolean;           // Sprint 5
+  hasBoomerang: boolean;
+  hasIceBoomerang?: boolean;        // Sprint 5
+  hasMediumIceBoomerang?: boolean;  // Sprint 5
+  hasShield: boolean;
+  hasUpgradedShield: boolean;
+  hasShieldUpgrade?: boolean;       // Sprint 5 Item 8
+  hasCandle?: boolean;              // Deprecated — accepted but ignored for back-compat
+  hasRedKey?: boolean;              // Sprint 9 Item 2
+  hasBlueRing?: boolean;            // Sprint 9 Item 7
+  hasBow?: boolean;
+  arrows?: number;                  // Sprint 5 Item 7
+  hasRaft?: boolean;                // Sprint 15a Item 3 (D3 reward)
+  // Sprint 16 Item 6: dungeon-item NPC handoff flags. Mirror has<Item>
+  // today but kept separately so future sprints can distinguish "kid has
+  // the item" from "kid took the NPC handoff." Old saves where these
+  // are absent get back-compat defaults in applySave below.
+  fireSwordTaken?: boolean;
+  bowTaken?: boolean;
+  raftTaken?: boolean;
+  triforcePieces?: boolean[];
+  knowsNumberBonds?: boolean;
+  knowsSpelling?: boolean;
+  spelledWords?: string[];
+  shieldDurability: number;
+  shieldMaxDurability: number;
+  selectedItem: 'boomerang' | 'bomb';
+  collectedItems: Record<string, number[]>;
+  deadEnemies: Record<string, number[]>;
+  unlockedDoors: Record<string, [number, number][]>;
+  npcGiven: Record<string, number[]>;
+}
+
+function buildSaveData(state: GameState): SaveData {
+  const collectedItems: Record<string, number[]> = {};
+  const deadEnemies: Record<string, number[]> = {};
+  const unlockedDoors: Record<string, [number, number][]> = {};
+  const npcGiven: Record<string, number[]> = {};
+
+  state.rooms.forEach((room, key) => {
+    const ci = room.items
+      .map((item, i) => item.collected ? i : -1)
+      .filter(i => i >= 0);
+    if (ci.length) collectedItems[key] = ci;
+
+    const de = room.enemies
+      .map((e, i) => e.dead ? i : -1)
+      .filter(i => i >= 0);
+    if (de.length) deadEnemies[key] = de;
+
+    // Track unlocked doors (tiles that were 9 and are now 6)
+    const doors: [number, number][] = [];
+    // We can't easily diff, so we skip door tracking on save — 
+    // doors will re-lock on load which is classic behavior
+
+    const ng = room.npcs
+      .map((npc, i) => npc.given ? i : -1)
+      .filter(i => i >= 0);
+    if (ng.length) npcGiven[key] = ng;
+  });
+
+  return {
+    health: state.player.maxHealth,
+    maxHealth: state.player.maxHealth,
+    rupees: state.player.rupees,
+    keys: state.player.keys,
+    bombs: state.player.bombs,
+    hasSword: state.player.hasSword,
+    hasFireSword: state.player.hasFireSword,
+    hasBoomerang: state.player.hasBoomerang,
+    hasIceBoomerang: state.player.hasIceBoomerang,
+    hasMediumIceBoomerang: state.player.hasMediumIceBoomerang,
+    hasShield: state.player.hasShield,
+    hasUpgradedShield: state.player.hasUpgradedShield,
+    hasShieldUpgrade: state.player.hasShieldUpgrade,
+    hasRedKey: state.player.hasRedKey ?? false,
+    hasBlueRing: state.player.hasBlueRing ?? false,
+    hasBow: state.player.hasBow,
+    arrows: state.player.arrows,
+    hasRaft: state.player.hasRaft ?? false,
+    fireSwordTaken: state.player.fireSwordTaken ?? false,
+    bowTaken: state.player.bowTaken ?? false,
+    raftTaken: state.player.raftTaken ?? false,
+    triforcePieces: [...state.player.triforcePieces],
+    knowsNumberBonds: state.player.knowsNumberBonds ?? false,
+    knowsSpelling: state.player.knowsSpelling ?? false,
+    spelledWords: [...(state.player.spelledWords ?? [])],
+    shieldDurability: state.player.shieldDurability,
+    shieldMaxDurability: state.player.shieldMaxDurability,
+    selectedItem: state.player.selectedItem,
+    collectedItems,
+    deadEnemies,
+    unlockedDoors: {},
+    npcGiven,
+  };
+}
+
+export function saveGame(state: GameState): void {
+  try {
+    const data = buildSaveData(state);
+    localStorage.setItem(SAVE_KEY, JSON.stringify(data));
+  } catch (e) {
+    console.warn('Failed to save game:', e);
+  }
+}
+
+export function loadSave(): SaveData | null {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as SaveData;
+  } catch {
+    return null;
+  }
+}
+
+export function deleteSave(): void {
+  localStorage.removeItem(SAVE_KEY);
+}
+
+export function hasSave(): boolean {
+  return localStorage.getItem(SAVE_KEY) !== null;
+}
+
+/** Apply saved progress to a fresh game state */
+export function applySave(state: GameState, save: SaveData): void {
+  state.player.health = save.health;
+  state.player.maxHealth = save.maxHealth;
+  state.player.rupees = save.rupees;
+  state.player.keys = save.keys;
+  state.player.bombs = save.bombs ?? 3;
+  state.player.hasSword = save.hasSword;
+  state.player.hasFireSword = save.hasFireSword ?? false;
+  state.player.hasBoomerang = save.hasBoomerang ?? false;
+  state.player.hasIceBoomerang = save.hasIceBoomerang ?? false;
+  state.player.hasMediumIceBoomerang = save.hasMediumIceBoomerang ?? false;
+  state.player.hasShield = save.hasShield ?? false;
+  state.player.hasUpgradedShield = save.hasUpgradedShield ?? false;
+  state.player.hasShieldUpgrade = save.hasShieldUpgrade ?? false;
+  state.player.hasRedKey = save.hasRedKey ?? false;
+  state.player.hasBlueRing = save.hasBlueRing ?? false;
+  state.player.hasBow = save.hasBow ?? false;
+  state.player.arrows = save.arrows ?? 0;
+  state.player.hasRaft = save.hasRaft ?? false;
+  // Sprint 16 Item 6: back-compat. Old saves predating Sprint 16 won't have
+  // *Taken flags. If the kid already had the underlying item, treat that
+  // as having taken the handoff (so the gated red_key drops behave as if
+  // the kid is past that NPC). Fresh saves default to false.
+  state.player.fireSwordTaken = save.fireSwordTaken ?? (save.hasFireSword ?? false);
+  state.player.bowTaken = save.bowTaken ?? (save.hasBow ?? false);
+  state.player.raftTaken = save.raftTaken ?? (save.hasRaft ?? false);
+  // save.hasCandle: deprecated — ignored for back-compat
+  if (Array.isArray(save.triforcePieces) && save.triforcePieces.length === 9) {
+    state.player.triforcePieces = [...save.triforcePieces];
+  }
+  state.player.knowsNumberBonds = save.knowsNumberBonds ?? false;
+  state.player.knowsSpelling = save.knowsSpelling ?? false;
+  state.player.spelledWords = Array.isArray(save.spelledWords) ? [...save.spelledWords] : [];
+  state.player.shieldDurability = save.shieldDurability ?? (state.player.hasShield ? 3 : 0);
+  state.player.shieldMaxDurability = save.shieldMaxDurability ?? (state.player.hasUpgradedShield ? 10 : 3);
+  // Back-compat: old saves may have selectedItem='candle' — coerce to 'boomerang'
+  state.player.selectedItem = (save.selectedItem === 'bomb' ? 'bomb' : 'boomerang');
+
+  // Restore collected items
+  for (const [key, indices] of Object.entries(save.collectedItems)) {
+    const room = state.rooms.get(key);
+    if (room) {
+      for (const i of indices) {
+        if (room.items[i]) room.items[i].collected = true;
+      }
+    }
+  }
+
+  // NPC given state
+  for (const [key, indices] of Object.entries(save.npcGiven)) {
+    const room = state.rooms.get(key);
+    if (room) {
+      for (const i of indices) {
+        if (room.npcs[i]) room.npcs[i].given = true;
+      }
+    }
+  }
+}
+
+/** Continue-safety-fix Item 3: where to respawn if the player died inside
+ *  a dungeon. Mapping y-range → entrance interior screen + spawn coords.
+ *  Avoids the player having to re-pay D2's 50-rupee toll on Continue. */
+function dungeonEntranceFor(deathScreenY: number): { screen: { x: number; y: number }; spawnX: number; spawnY: number } | null {
+  // D1 spans y -2 .. -8 (boss at -7, triforce -8)
+  if (deathScreenY <= -2 && deathScreenY >= -8) {
+    return { screen: { x: 0, y: -2 }, spawnX: 7 * TILE_SIZE, spawnY: 9 * TILE_SIZE };
+  }
+  // D2 spans y -10 .. -16
+  if (deathScreenY <= -10 && deathScreenY >= -16) {
+    return { screen: { x: 0, y: -10 }, spawnX: 7 * TILE_SIZE, spawnY: 8 * TILE_SIZE };
+  }
+  // Sprint 15a Item 6: D3 spans y -18 .. -25 (Manji body) — see maps.ts.
+  // Respawn at the entrance interior (0,-18) so the kid doesn't re-pay the
+  // 50-rupee toll on Continue.
+  if (deathScreenY <= -18 && deathScreenY >= -25) {
+    return { screen: { x: 0, y: -18 }, spawnX: 7 * TILE_SIZE, spawnY: 9 * TILE_SIZE };
+  }
+  return null;
+}
+
+/** Respawn: keep items/progress, reset position to start, heal to full, enemies reset.
+ *  Continue-safety-fix:
+ *   - dungeon deaths respawn INSIDE the dungeon entrance (Item 3) so the
+ *     player doesn't re-pay an entry toll;
+ *   - replays the per-dungeon-visit tile mutations so unlocked doors and
+ *     broken bombable walls stay open (Items 1 + 4);
+ *   - re-grants the red key if the D1 old man already gave it but the
+ *     player no longer holds it AND no red door is open in the current
+ *     visit (Item 2).
+ */
+export function respawnState(state: GameState): GameState {
+  saveGame(state);
+  const save = loadSave();
+
+  // Item 3: choose respawn position based on where the player died.
+  const deathScreen = state.currentScreen;
+  const dungeonEntrance = dungeonEntranceFor(deathScreen.y);
+  const respawnScreen = dungeonEntrance ? dungeonEntrance.screen : { x: 0, y: 0 };
+  const respawnX = dungeonEntrance ? dungeonEntrance.spawnX : 7 * TILE_SIZE;
+  const respawnY = dungeonEntrance ? dungeonEntrance.spawnY : 3 * TILE_SIZE;
+
+  const fresh: GameState = {
+    player: {
+      pos: { x: respawnX, y: respawnY },
+      width: 16, height: 16,
+      direction: 'down' as const,
+      health: state.player.maxHealth,
+      maxHealth: state.player.maxHealth,
+      attacking: false, attackTimer: 0,
+      invincible: false, invincibleTimer: 0,
+      rupees: state.player.rupees,
+      keys: state.player.keys,
+      bombs: state.player.bombs,
+      hasSword: state.player.hasSword,
+      hasFireSword: state.player.hasFireSword,
+      hasBoomerang: state.player.hasBoomerang,
+      hasIceBoomerang: state.player.hasIceBoomerang,
+      hasMediumIceBoomerang: state.player.hasMediumIceBoomerang,
+      hasShield: state.player.hasShield,
+      hasUpgradedShield: state.player.hasUpgradedShield,
+      hasShieldUpgrade: state.player.hasShieldUpgrade,
+      hasRedKey: state.player.hasRedKey,
+      hasBlueRing: state.player.hasBlueRing,
+      hasBow: state.player.hasBow,
+      arrows: state.player.arrows,
+      hasRaft: state.player.hasRaft,
+      fireSwordTaken: state.player.fireSwordTaken,
+      bowTaken: state.player.bowTaken,
+      raftTaken: state.player.raftTaken,
+      triforcePieces: [...state.player.triforcePieces],
+      knowsNumberBonds: state.player.knowsNumberBonds,
+      knowsSpelling: state.player.knowsSpelling,
+      spelledWords: [...(state.player.spelledWords ?? [])],
+      shieldDurability: state.player.shieldDurability,
+      shieldMaxDurability: state.player.shieldMaxDurability,
+      moveTimer: 0,
+      selectedItem: state.player.selectedItem,
+      knockback: null,
+      swordBeamCooldown: 0,
+      encounterGrace: 0,
+    },
+    currentScreen: respawnScreen,
+    rooms: buildWorldMap(),
+    projectiles: [],
+    bombs: [],
+    boomerang: null,
+    gamePhase: 'playing' as const,
+    screenTransition: null,
+    warpEmerge: null,
+    activeMessage: null,
+    messageTimer: 0,
+    exploredRooms: new Set([`${respawnScreen.x},${respawnScreen.y}`]),
+    encounter: null,
+    mathMonster: null,
+    raftRide: null,
+  };
+
+  // Restore collected items and NPC state from save
+  if (save) {
+    applySave(fresh, {
+      ...save,
+      health: fresh.player.maxHealth,
+    });
+  }
+
+  // Continue-safety-fix Items 1 + 4: copy + replay the per-dungeon-visit
+  // tile mutations onto the freshly-built rooms so doors stay unlocked
+  // and bombable walls stay broken.
+  copyDungeonMutationsTo(state, fresh);
+  copyRedDoorFlagTo(state, fresh);
+  applyDungeonMutationsToRooms(fresh, fresh.rooms);
+
+  // Sprint 16 Item 1: the Sprint-9 oldManGaveRedKey re-grant block was
+  // removed. Red key is now a regular floor pickup gated on hasFireSword,
+  // and persists through the dungeon-mutation map (Sprint 11 Item 1) like
+  // any other dungeon-state change. Old saves that already set hasRedKey
+  // keep it through applySave above; old saves with oldManGaveRedKey=true
+  // but hasRedKey=false are post-D1 and don't need a key.
+
+  return fresh;
+}
